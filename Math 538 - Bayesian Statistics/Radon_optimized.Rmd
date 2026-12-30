@@ -1,0 +1,2364 @@
+---
+title: "Hamiltonian Monte Carlo in Bayesian Statistics"
+author: "Jeff Liu, Caleb Gaspar Pineda"
+date: "`r Sys.Date()`"
+output: pdf_document
+geometry: margin=0.75in
+bibliography: Radon_revised.bib
+csl: https://raw.githubusercontent.com/citation-style-language/styles/master/ieee.csl
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Abstract
+
+We compare random-walk Metropolis-Hastings (MH), fixed-length
+Hamiltonian Monte Carlo (HMC), and the No-U-Turn Sampler (NUTS) in a
+hierarchical regression of residential radon measurements from 919
+households in 85 Minnesota counties. With 12,000 retained draws per
+method, all 175 parameters passed our convergence and effective sample
+size checks for revised HMC and NUTS. None passed for random-walk MH. In
+the initial HMC run, an overall acceptance rate of 57.8% concealed a
+chain that accepted no proposals after warmup. Reducing the leapfrog
+step size while holding integration time fixed restored movement in that
+chain. Both gradient-based methods estimated a first-floor to basement
+geometric mean ratio of 0.525, corresponding to a 47.5% lower radon
+concentration on the first floor.
+
+# 1 History and Motivation of Hamiltonian Monte Carlo
+
+The development of Hamiltonian Monte Carlo (HMC) draws upon fundamental
+concepts from classical mechanics, statistical mechanics, and
+probability theory.
+
+In the 1830s, William Rowan Hamilton formulated the equations of motion
+in terms of generalized positions and momenta [@hamilton1835]. The joint
+space of these variables is called phase space. A result Joseph
+Liouville proved in 1838 laid the mathematical groundwork for what is
+now called Liouville's theorem [@nolte2010]. In Hamiltonian mechanics,
+the theorem states that the flow preserves volume in phase space.
+Section 2.5 explains why this matters for sampling.
+
+The Boltzmann-Gibbs distribution connects mechanics to probability. At
+thermal equilibrium, the density of a system in the canonical ensemble
+depends on its total energy [@gibbs1902],
+
+$$\pi(\mathbf{q},\mathbf{p})
+\propto
+\exp\left\{-\frac{H(\mathbf{q},\mathbf{p})}{k_B T}\right\},$$
+
+where $H(\mathbf{q},\mathbf{p})$ represents the total energy of the
+system, $k_B$ is the Boltzmann constant, and $T$ is the absolute
+temperature.
+
+This relationship provides the theoretical foundation for constructing a
+probability distribution through an energy function and interpreting the
+negative log-posterior density as potential energy in HMC.
+
+In the 1980s, physicists studying lattice quantum chromodynamics (QCD),
+which describes the interactions between quarks and gluons, encountered
+significant computational challenges. Traditional random-walk Metropolis
+methods explored high-dimensional state spaces inefficiently, making
+large-scale simulations computationally expensive.
+
+In 1987, computational physicists Simon Duane, Anthony Kennedy, Brian
+Pendleton, and Duncan Roweth published their landmark paper, *Hybrid
+Monte Carlo*, in *Physics Letters B* [@duane1987]. Their method combined
+Hamiltonian dynamics with the Metropolis algorithm through three
+fundamental components.
+
+1.  **Augmentation of the target distribution.** The parameters of
+    interest are treated as position variables $\mathbf{q}$, and
+    auxiliary momentum variables $\mathbf{p}$ are introduced to
+    construct a joint probability distribution in phase space.
+
+2.  **Numerical integration.** A reversible, volume-preserving numerical
+    integrator, known as the leapfrog integrator, is used to approximate
+    continuous Hamiltonian dynamics through discrete computational
+    steps.
+
+3.  **Metropolis correction.** A Metropolis acceptance-rejection step is
+    applied at the end of each trajectory based on the change in
+    Hamiltonian energy, correcting for numerical integration errors and
+    preserving the target distribution.
+
+In the 1990s, computer scientist and statistician Radford Neal helped
+introduce HMC to the broader statistical community through his work on
+Bayesian neural networks (BNNs). His 1996 book, *Bayesian Learning for
+Neural Networks* [@neal1996], demonstrated how gradients of the
+log-posterior density could be exploited to overcome the inefficient
+random-walk behavior of conventional Metropolis algorithms in
+high-dimensional Bayesian models.
+
+To understand why HMC offers a computational advantage, we first examine
+the geometry of high-dimensional probability distributions and its
+implications for traditional MCMC methods.
+
+## 1.1 The Typical Set and the Limitations of Random-Walk Metropolis-Hastings
+
+One of the fundamental challenges of Bayesian computation in
+high-dimensional spaces is the distinction between probability density
+and probability mass. Although the posterior mode identifies the point
+of maximum density, most of the probability mass may be concentrated far
+away from this point.
+
+Consider a $d$-dimensional standard normal distribution,
+
+$$\mathbf{X}\sim N_d(\mathbf{0},I_d),$$
+
+with probability density
+
+$$\pi(\mathbf{x})
+=(2\pi)^{-d/2}
+\exp\left\{-\frac{1}{2}\|\mathbf{x}\|^2\right\}.$$
+
+Clearly, the probability density is maximized at the origin. However,
+since $X_1,\ldots,X_d\overset{iid}{\sim}N(0,1)$, by the definition of
+the chi-squared distribution,
+
+$$\|\mathbf{X}\|^2
+=\mathbf{X}^{\top}\mathbf{X}
+=\sum_{i=1}^{d}X_i^2
+\sim\chi_d^2.$$
+
+Consequently,
+
+$$E[\|\mathbf{X}\|^2]=d,
+\qquad
+\mathrm{Var}(\|\mathbf{X}\|^2)=2d.$$
+
+By the weak law of large numbers and the continuous mapping theorem,
+
+$$\frac{\|\mathbf{X}\|^2}{d}
+\xrightarrow{P}1
+\quad\Longrightarrow\quad
+\frac{\|\mathbf{X}\|}{\sqrt{d}}
+\xrightarrow{P}1.$$
+
+As dimensionality increases, probability mass becomes concentrated
+within a relatively thin spherical shell of radius approximately
+$\sqrt{d}$. This phenomenon illustrates the concept of the **typical
+set**, a region containing most of the probability mass despite having
+substantially lower density than the mode [@betancourt2017conceptual].
+
+For example, in a 175-dimensional standard normal distribution, the
+typical radius is approximately $\sqrt{175}\approx13.23$ units away from
+the origin.
+
+This concentration of probability mass presents a significant challenge
+for traditional random-walk Metropolis-Hastings (MH) algorithms.
+
+Consider a symmetric Gaussian random-walk proposal,
+
+$$\mathbf{x}^*=\mathbf{x}+\boldsymbol{\epsilon},
+\qquad
+\boldsymbol{\epsilon}\sim N_d(\mathbf{0},s^2I_d),$$
+
+where $s$ denotes the proposal standard deviation.
+
+The expected squared proposal distance is
+
+$$\begin{aligned}
+E[\|\mathbf{x}^*-\mathbf{x}\|^2]
+&=E[\|\boldsymbol{\epsilon}\|^2]\\
+&=\sum_{i=1}^{d}E[\epsilon_i^2]\\
+&=ds^2.
+\end{aligned}$$
+
+Furthermore, conditional on the current position,
+
+$$\begin{aligned}
+E[\|\mathbf{x}^*\|^2\mid\mathbf{x}]
+&=E[\|\mathbf{x}+\boldsymbol{\epsilon}\|^2
+\mid\mathbf{x}]\\
+&=\|\mathbf{x}\|^2
++2\mathbf{x}^{\top}E[\boldsymbol{\epsilon}]
++E[\|\boldsymbol{\epsilon}\|^2]\\
+&=\|\mathbf{x}\|^2+ds^2.
+\end{aligned}$$
+
+For a fixed proposal scale $s$, the expected increase in squared
+distance grows linearly with dimensionality. Consequently, proposals
+increasingly move outside the typical set and into regions of
+substantially lower probability density.
+
+For the standard normal target distribution, the Metropolis acceptance
+probability is
+
+$$\begin{aligned}
+\alpha(\mathbf{x},\mathbf{x}^*)
+&=\min\left\{1,
+\frac{\pi(\mathbf{x}^*)}{\pi(\mathbf{x})}\right\}\\
+&=\min\left\{1,
+\exp\left[-\frac{1}{2}
+\left(\|\mathbf{x}^*\|^2-\|\mathbf{x}\|^2\right)
+\right]\right\}.
+\end{aligned}$$
+
+Thus, proposals that substantially increase the squared distance from
+the origin have exponentially smaller acceptance probabilities.
+
+This creates a fundamental trade-off in random-walk MH:
+
+- A large proposal scale results in frequent rejection.
+- A small proposal scale results in slow exploration, high
+  autocorrelation, and low effective sample sizes.
+
+HMC addresses this limitation by incorporating momentum and gradient
+information to construct directed trajectories that can travel
+substantial distances through the typical set while maintaining
+relatively high acceptance probabilities [@betancourt2017conceptual].
+
+## 1.2 Computational Scalability of MH and HMC
+
+The geometric challenges associated with high-dimensional probability
+distributions have direct implications for the computational scalability
+of MCMC algorithms.
+
+As discussed by Neal [@neal2011], under suitable regularity conditions,
+HMC exhibits more favorable computational scaling than random-walk MH as
+the dimensionality $d$ of the parameter space increases.
+
+### 1.2.1 Random-Walk Metropolis-Hastings
+
+For a Gaussian random walk, the expected squared proposal distance is
+$ds^2$. Under the optimal scaling assumptions of Roberts, Gelman, and
+Gilks [@roberts1997], we choose $s$ so that this distance stays bounded
+above and away from zero. We use $\Theta$ to denote growth of the same
+order up to positive constant factors.
+
+$$ds^2=\Theta(1)
+\quad\Longrightarrow\quad
+s=\Theta(d^{-1/2}).$$
+
+The typical displacement of a coordinate after $N$ random-walk
+iterations scales as $\sqrt{N}s$. To move a distance of constant order
+in that coordinate, we therefore need
+
+$$\sqrt{N}s=\Theta(1)
+\quad\Longrightarrow\quad
+N=\Theta(d).$$
+
+Assuming each posterior evaluation requires $O(d)$ computational
+operations, the total computational cost per approximately independent
+sample scales as
+
+$$\underbrace{O(d)}_{\text{Iterations}}
+\times
+\underbrace{O(d)}_{\text{Cost per iteration}}
+=\boxed{O(d^2)}.$$
+
+### 1.2.2 Hamiltonian Monte Carlo
+
+HMC uses gradient information and momentum to generate directed
+trajectories, allowing the sampler to avoid the diffusive behavior of
+random-walk proposals.
+
+For smooth product targets, Beskos et al. [@beskos2013] show how to
+scale the leapfrog step size so that the limiting acceptance probability
+lies strictly between zero and one. With a fixed integration time
+$\tau>0$, this gives
+
+$$\epsilon=\Theta(d^{-1/4})
+\quad\Longrightarrow\quad
+L=\frac{\tau}{\epsilon}=\Theta(d^{1/4}).$$
+
+Assuming each gradient evaluation requires $O(d)$ computational
+operations and a well-tuned trajectory produces an approximately
+independent sample, the total computational cost scales as
+
+$$\underbrace{O(d^{1/4})}_{\text{Leapfrog steps}}
+\times
+\underbrace{O(d)}_{\text{Cost per step}}
+=\boxed{O(d^{5/4})}.$$
+
+Here a step means one complete proposal for MH and one leapfrog update
+for HMC.
+
+| Computational property                     | Random-Walk MH |      HMC      |
+|:---------------------------------|:-----------------:|:-----------------:|
+| Proposal or integration step size          | $O(d^{-1/2})$  | $O(d^{-1/4})$ |
+| Steps per approximately independent sample |     $O(d)$     | $O(d^{1/4})$  |
+| Computational cost per step                |     $O(d)$     |    $O(d)$     |
+| **Total computational cost**               |    $O(d^2)$    | $O(d^{5/4})$  |
+
+: Computational cost per approximately independent draw under the
+scaling assumptions of Section 1.2.
+
+The ratio of the leading cost terms grows with dimension as follows.
+
+$$\frac{\text{Cost}_{\mathrm{MH}}}
+{\text{Cost}_{\mathrm{HMC}}}
+\propto
+\frac{d^2}{d^{5/4}}
+=\boxed{d^{3/4}}.$$
+
+The table evaluates these powers of $d$ with the multiplicative
+constants set to one. The highlighted row corresponds to the dimension
+of the radon model.
+
+| Dimensions ($d$) | MH ($d^2$) | HMC ($d^{5/4}$) | Relative scaling ($d^{3/4}$) |
+|-----------------:|-----------------:|-----------------:|-----------------:|
+|               10 |        100 |           17.78 |                         5.62 |
+|               50 |      2,500 |          132.96 |                        18.80 |
+|              100 |     10,000 |          316.23 |                        31.62 |
+|          **175** | **30,625** |      **636.50** |                    **48.11** |
+|              500 |    250,000 |        2,364.35 |                       105.74 |
+|            1,000 |  1,000,000 |        5,623.41 |                       177.83 |
+
+: Theoretical growth factors by dimension. The final column gives the
+ratio of the two powers of $d$.
+
+A tenfold increase in dimension multiplies the leading cost term by 100
+for random-walk MH and by approximately 17.78 for HMC.
+
+Although HMC is generally more computationally expensive per iteration
+due to repeated gradient evaluations, its ability to generate less
+correlated samples can substantially reduce the computational cost per
+effective sample.
+
+These theoretical scaling results assume sufficiently smooth,
+independent-component target distributions and appropriately tuned
+algorithms. Multiplicative constants are omitted, so the relative
+scaling values should not be interpreted as actual runtime speedups. In
+practice, posterior geometry, parameterization, algorithm tuning, and
+computational implementation also influence sampling efficiency.
+
+## 1.3 Development of NUTS and the Widespread Adoption of HMC
+
+Despite its favorable computational scaling, the widespread adoption of
+HMC in applied Bayesian statistics was initially limited by two
+practical challenges.
+
+1.  **Parameter tuning.** Standard HMC requires careful selection of the
+    leapfrog step size $\epsilon$ and the number of leapfrog steps $L$,
+    both of which significantly influence sampling efficiency.
+
+2.  **Gradient computation.** HMC requires repeated evaluations of the
+    gradient of the log-posterior density,
+    $\nabla_{\mathbf{q}}\log p(\mathbf{q}\mid\mathbf{y})$. Manually
+    deriving and implementing these gradients can be tedious and
+    error-prone, particularly for complex Bayesian hierarchical models.
+
+In 2011, Matthew Hoffman and Andrew Gelman proposed the No-U-Turn
+Sampler (NUTS), which was subsequently published in 2014
+[@hoffmanGelman2014].
+
+NUTS eliminates the need to manually specify $L$ by dynamically
+extending Hamiltonian trajectories until they begin to double back on
+themselves. The authors also introduced a dual averaging procedure to
+automatically adapt the step size $\epsilon$ during warmup.
+
+Another major advancement was the development of probabilistic
+programming languages such as Stan. Through automatic differentiation
+(AD), Stan systematically applies the chain rule to compute gradients of
+the log-posterior density, eliminating the need for users to manually
+derive and implement analytical gradients [@carpenter2017].
+
+The integration of NUTS and automatic differentiation substantially
+reduced the technical barriers associated with implementing HMC.
+Statisticians could specify the likelihood and prior distributions of a
+Bayesian model while delegating gradient computation and much of the
+sampler tuning to the software.
+
+Together, these developments helped transform HMC from a specialized
+computational technique originally developed in physics into a widely
+used sampling method in modern Bayesian statistics.
+
+The following sections establish the mathematical foundations of HMC,
+describe its computational implementation, and examine its performance
+through a 175-dimensional hierarchical Bayesian regression model using
+residential radon measurements from Minnesota.
+
+# 2 Mathematical Foundations of Hamiltonian Monte Carlo
+
+## 2.1 The General Sampling Problem
+
+Given a differentiable function $f:\mathbb{R}^d\to\mathbb{R}$, our
+objective is to sample a random vector $\mathbf{x}\in\mathbb{R}^d$ from
+the target probability density
+
+$$\boxed{\pi(\mathbf{x})\propto\exp\{-f(\mathbf{x})\}.}$$
+
+More precisely,
+
+$$\pi(\mathbf{x})=\frac{1}{Z}\exp\{-f(\mathbf{x})\},
+\qquad
+Z=\int_{\mathbb{R}^d}\exp\{-f(\mathbf{x})\}\,d\mathbf{x},$$
+
+where $Z$ is a finite normalizing constant that is often computationally
+intractable in high-dimensional problems.
+
+In Bayesian inference, the target distribution is typically the
+posterior distribution of an unknown parameter vector $\mathbf{q}$ given
+observed data $\mathbf{y}$. By Bayes' theorem,
+
+$$\pi(\mathbf{q})
+=p(\mathbf{q}\mid\mathbf{y})
+=\frac{p(\mathbf{y}\mid\mathbf{q})p(\mathbf{q})}
+{p(\mathbf{y})}
+\propto p(\mathbf{y}\mid\mathbf{q})p(\mathbf{q}).$$
+
+Defining the negative log unnormalized posterior as
+
+$$f(\mathbf{q})
+=-\log p(\mathbf{y}\mid\mathbf{q})-\log p(\mathbf{q}),$$
+
+we recover the general sampling problem
+
+$$\pi(\mathbf{q})\propto\exp\{-f(\mathbf{q})\},$$
+
+where $Z=p(\mathbf{y})$ corresponds to the marginal likelihood.
+
+HMC exploits evaluations of $f(\mathbf{q})$ and its gradient
+$\nabla f(\mathbf{q})$ to construct proposals without explicitly
+computing the normalizing constant. To accomplish this, HMC reformulates
+the statistical sampling problem as a system of Hamiltonian dynamics
+[@neal2011].
+
+## 2.2 Potential and Kinetic Energy
+
+Drawing inspiration from classical mechanics, HMC interprets the
+parameter vector $\mathbf{q}\in\mathbb{R}^d$ as the position of a
+hypothetical particle moving through a potential energy field determined
+by the target distribution.
+
+The potential energy is defined as
+
+$$\boxed{
+U(\mathbf{q})=f(\mathbf{q})
+=-\log\pi(\mathbf{q})+C,
+}$$
+
+where $C$ is a constant independent of $\mathbf{q}$. Under this
+formulation, regions of high posterior density correspond to regions of
+low potential energy.
+
+An auxiliary momentum variable $\mathbf{p}\in\mathbb{R}^d$ is introduced
+independently of $\mathbf{q}$,
+
+$$\mathbf{p}\sim N_d(\mathbf{0},M),$$
+
+where $M$ is a symmetric positive-definite mass matrix that governs the
+relationship between momentum and velocity.
+
+The corresponding kinetic energy is defined as
+
+$$\boxed{
+K(\mathbf{p})=\frac{1}{2}\mathbf{p}^{\top}M^{-1}\mathbf{p}.
+}$$
+
+For simplicity, our manual implementation of standard HMC assumes
+$M=I_d$. Consequently, the momentum follows a standard multivariate
+normal distribution, and the kinetic energy simplifies to
+
+$$K(\mathbf{p})
+=\frac{1}{2}\mathbf{p}^{\top}\mathbf{p}
+=\frac{1}{2}\sum_{j=1}^{d}p_j^2.$$
+
+Although the identity mass matrix simplifies computation, an
+appropriately chosen mass matrix can improve sampling efficiency by
+accommodating differences in parameter scales and posterior
+correlations.
+
+## 2.3 The Hamiltonian and Augmented Distribution
+
+The Hamiltonian represents the total energy of the system and is defined
+as the sum of potential and kinetic energy,
+
+$$\boxed{
+H(\mathbf{q},\mathbf{p})
+=U(\mathbf{q})+K(\mathbf{p}).
+}$$
+
+Following the Boltzmann-Gibbs formulation introduced in Section 1, with
+the energy scale normalized such that $k_BT=1$, the corresponding joint
+probability density over position and momentum is
+
+$$\begin{aligned}
+\pi(\mathbf{q},\mathbf{p})
+&\propto\exp\{-H(\mathbf{q},\mathbf{p})\}\\
+&=\exp\{-U(\mathbf{q})-K(\mathbf{p})\}\\
+&=\exp\{-U(\mathbf{q})\}\exp\{-K(\mathbf{p})\}\\
+&\propto\pi(\mathbf{q})p(\mathbf{p}).
+\end{aligned}$$
+
+Since position and momentum are independent under the augmented
+distribution, the normalized joint density factorizes as
+
+$$\pi(\mathbf{q},\mathbf{p})
+=\pi(\mathbf{q})p(\mathbf{p}).$$
+
+Marginalizing over the auxiliary momentum variable recovers the original
+target distribution,
+
+$$\begin{aligned}
+\int_{\mathbb{R}^d}
+\pi(\mathbf{q},\mathbf{p})\,d\mathbf{p}
+&=\pi(\mathbf{q})
+\underbrace{
+\int_{\mathbb{R}^d}p(\mathbf{p})\,d\mathbf{p}
+}_{=1}\\
+&=\pi(\mathbf{q}).
+\end{aligned}$$
+
+Therefore, sampling from the augmented $2d$-dimensional distribution and
+discarding the momentum variables yields samples from the original
+$d$-dimensional posterior distribution.
+
+The introduction of momentum enables HMC to construct directed
+trajectories through the parameter space using Hamilton's equations of
+motion.
+
+## 2.4 Hamilton's Equations of Motion
+
+Given the Hamiltonian $H(\mathbf{q},\mathbf{p})$, the evolution of
+position and momentum over a fictitious time $t$ is governed by
+Hamilton's equations,
+
+$$\boxed{
+\begin{aligned}
+\frac{d\mathbf{q}}{dt}
+&=\frac{\partial H}{\partial\mathbf{p}}
+=M^{-1}\mathbf{p},\\
+\frac{d\mathbf{p}}{dt}
+&=-\frac{\partial H}{\partial\mathbf{q}}
+=-\nabla U(\mathbf{q})
+=\nabla\log\pi(\mathbf{q}).
+\end{aligned}
+}$$
+
+When $M=I_d$, these equations simplify to
+
+$$\frac{d\mathbf{q}}{dt}=\mathbf{p},
+\qquad
+\frac{d\mathbf{p}}{dt}=\nabla\log\pi(\mathbf{q}).$$
+
+The first equation determines how position changes according to the
+current momentum, while the second determines how momentum changes
+according to the gradient of the log posterior.
+
+Since the normalizing constant is independent of $\mathbf{q}$,
+
+$$\begin{aligned}
+\nabla\log\pi(\mathbf{q})
+&=\nabla\log p(\mathbf{y}\mid\mathbf{q})
++\nabla\log p(\mathbf{q})
+-\underbrace{\nabla\log p(\mathbf{y})}_{=0}\\
+&=\nabla\log p(\mathbf{y}\mid\mathbf{q})
++\nabla\log p(\mathbf{q}).
+\end{aligned}$$
+
+Thus, the gradient required by HMC can be obtained entirely from the
+likelihood and prior distributions.
+
+The interaction between momentum and the posterior gradient allows the
+particle to respond to the local geometry of the target distribution
+while maintaining its direction of motion. This mechanism enables HMC to
+travel substantial distances through the typical set while avoiding the
+diffusive behavior of random-walk MH.
+
+## 2.5 Fundamental Properties of Hamiltonian Dynamics
+
+Three fundamental properties of Hamiltonian dynamics make it
+particularly suitable for constructing MCMC algorithms [@neal2011;
+@betancourt2017conceptual].
+
+### Conservation of Energy
+
+Under exact Hamiltonian dynamics, the total energy of the system remains
+constant along a trajectory.
+
+Applying the multivariate chain rule,
+
+$$\begin{aligned}
+\frac{dH}{dt}
+&=\left(\frac{\partial H}{\partial\mathbf{q}}\right)^\top
+\frac{d\mathbf{q}}{dt}
++\left(\frac{\partial H}{\partial\mathbf{p}}\right)^\top
+\frac{d\mathbf{p}}{dt}\\
+&=\left(\frac{\partial H}{\partial\mathbf{q}}\right)^\top
+\frac{\partial H}{\partial\mathbf{p}}
+-\left(\frac{\partial H}{\partial\mathbf{p}}\right)^\top
+\frac{\partial H}{\partial\mathbf{q}}\\
+&=0.
+\end{aligned}$$
+
+Consequently,
+
+$$\boxed{
+H(\mathbf{q}(t),\mathbf{p}(t))
+=H(\mathbf{q}(0),\mathbf{p}(0)).
+}$$
+
+Although potential and kinetic energy may change throughout the
+trajectory, their sum remains constant. Since the augmented density is
+proportional to $\exp(-H)$, its value also remains constant along an
+exact Hamiltonian trajectory.
+
+### Time Reversibility
+
+For the quadratic kinetic energy used in HMC, Hamiltonian dynamics are
+reversible under momentum negation.
+
+Suppose a trajectory evolves from $(\mathbf{q},\mathbf{p})$ to
+$(\mathbf{q}^*,\mathbf{p}^*)$ over an integration time $\tau$. Negating
+the final momentum and evolving the system for the same duration returns
+it to $(\mathbf{q},-\mathbf{p})$.
+
+$$(\mathbf{q},\mathbf{p})
+\xrightarrow{\tau}
+(\mathbf{q}^*,\mathbf{p}^*)$$
+
+$$(\mathbf{q}^*,-\mathbf{p}^*)
+\xrightarrow{\tau}
+(\mathbf{q},-\mathbf{p}).$$
+
+This property allows HMC to construct reversible proposals that satisfy
+detailed balance after the Metropolis correction.
+
+### Volume Preservation
+
+By Liouville's theorem, Hamiltonian dynamics preserve volume in phase
+space.
+
+Let $\Phi_t$ denote the Hamiltonian flow that maps an initial state to
+its state after time $t$,
+
+$$\Phi_t:(\mathbf{q}(0),\mathbf{p}(0))
+\longmapsto(\mathbf{q}(t),\mathbf{p}(t)).$$
+
+The absolute determinant of its Jacobian satisfies
+
+$$\boxed{
+\left|\det D\Phi_t(\mathbf{q},\mathbf{p})\right|=1.
+}$$
+
+Consequently, Hamiltonian flow neither expands nor contracts volume in
+phase space, eliminating the need for an additional Jacobian adjustment
+associated with the trajectory itself.
+
+Together, conservation of energy and volume preservation ensure that
+exact Hamiltonian dynamics preserve the augmented target distribution.
+Time reversibility facilitates the construction of valid Metropolis
+proposals when numerical integration is required.
+
+# 3 The Standard Hamiltonian Monte Carlo Algorithm
+
+The mathematical properties established in Section 2 provide the
+foundation for constructing an MCMC algorithm that preserves the target
+posterior distribution.
+
+A standard HMC iteration consists of three main components: momentum
+refreshment, numerical integration of Hamilton's equations, and a
+Metropolis acceptance correction [@duane1987; @neal2011].
+
+## 3.1 Momentum Refreshment
+
+Since exact Hamiltonian dynamics conserve energy, repeatedly following a
+deterministic trajectory without refreshing momentum would confine the
+system to a single energy level.
+
+To enable exploration across different energy levels, HMC independently
+samples a new momentum vector at the beginning of each iteration,
+
+$$\mathbf{p}\sim N_d(\mathbf{0},M).$$
+
+Recall that the augmented distribution factorizes as
+
+$$\pi(\mathbf{q},\mathbf{p})
+=\pi(\mathbf{q})p(\mathbf{p}).$$
+
+It follows that the full conditional distribution of momentum is
+
+$$\begin{aligned}
+\pi(\mathbf{p}\mid\mathbf{q})
+&=\frac{\pi(\mathbf{q},\mathbf{p})}{\pi(\mathbf{q})}\\
+&=p(\mathbf{p}).
+\end{aligned}$$
+
+Therefore, momentum refreshment can be interpreted as a Gibbs update
+that preserves the augmented target distribution.
+
+This step introduces randomness into the otherwise deterministic
+Hamiltonian dynamics. Although the Hamiltonian is conserved along each
+exact trajectory, refreshing momentum allows the energy to change
+between successive trajectories.
+
+## 3.2 Leapfrog Integration
+
+For most Bayesian models, Hamilton's equations cannot be solved
+analytically. HMC therefore approximates the continuous trajectory using
+a numerical integration method known as the leapfrog integrator.
+
+Let $\epsilon>0$ denote the integration step size and $L$ denote the
+number of leapfrog steps. Given an initial position and momentum
+$(\mathbf{q}_0,\mathbf{p}_0)$, each leapfrog step consists of three
+updates.
+
+For $\ell=0,\ldots,L-1$, the three updates are
+
+$$\begin{aligned}
+\mathbf p_{\ell+1/2}
+ &= \mathbf p_\ell - \frac{\epsilon}{2}\nabla U(\mathbf q_\ell)
+ && \text{(half momentum step)},\\[4pt]
+\mathbf q_{\ell+1}
+ &= \mathbf q_\ell + \epsilon M^{-1}\mathbf p_{\ell+1/2}
+ && \text{(full position step)},\\[4pt]
+\mathbf p_{\ell+1}
+ &= \mathbf p_{\ell+1/2} - \frac{\epsilon}{2}\nabla U(\mathbf q_{\ell+1})
+ && \text{(half momentum step)}.
+\end{aligned}$$
+
+After $L$ leapfrog steps, the system reaches
+$(\mathbf{q}_L,\mathbf{p}_L)$ with a total integration time of
+
+$$\boxed{\tau=L\epsilon.}$$
+
+The leapfrog integrator is particularly suitable for HMC because it
+retains the reversibility and volume-preserving properties of exact
+Hamiltonian dynamics.
+
+However, numerical integration introduces approximation errors, and the
+Hamiltonian is only approximately conserved. Consequently, a Metropolis
+correction is required to preserve the target distribution.
+
+## 3.3 Metropolis Acceptance Correction
+
+After completing $L$ leapfrog steps, the final momentum is negated to
+obtain the proposed state,
+
+$$(\mathbf{q}^*,\mathbf{p}^*)
+=(\mathbf{q}_L,-\mathbf{p}_L).$$
+
+The change in Hamiltonian energy is
+
+$$\Delta H
+=H(\mathbf{q}^*,\mathbf{p}^*)
+-H(\mathbf{q}_0,\mathbf{p}_0).$$
+
+Since the leapfrog integrator is reversible under momentum negation and
+preserves volume, the Metropolis acceptance probability simplifies to
+
+$$\begin{aligned}
+\alpha
+&=\min\left\{1,
+\frac{\pi(\mathbf{q}^*,\mathbf{p}^*)}
+{\pi(\mathbf{q}_0,\mathbf{p}_0)}\right\}\\
+&=\min\left\{1,
+\frac{\exp\{-H(\mathbf{q}^*,\mathbf{p}^*)\}}
+{\exp\{-H(\mathbf{q}_0,\mathbf{p}_0)\}}\right\}\\
+&=\min\left\{1,\exp(-\Delta H)\right\}.
+\end{aligned}$$
+
+Equivalently,
+
+$$\boxed{
+\alpha=
+\begin{cases}
+1, & \Delta H\leq 0,\\
+\exp(-\Delta H), & \Delta H>0.
+\end{cases}
+}$$
+
+Under exact Hamiltonian dynamics, $\Delta H=0$, resulting in an
+acceptance probability of one. Under numerical integration, the
+Metropolis correction accounts for energy errors and ensures that the
+resulting transition preserves the augmented target distribution.
+
+## 3.4 Summary of the Standard HMC Algorithm
+
+Let $\mathbf{q}^{(0)}$ denote the initial position, $M$ the mass matrix,
+$\epsilon$ the integration step size, $L$ the number of leapfrog steps,
+and $T$ the total number of MCMC iterations.
+
+For $t=1,\ldots,T$, perform the following steps.
+
+1.  **Initialize the position**
+
+    $$\mathbf{q}_0=\mathbf{q}^{(t-1)}.$$
+
+2.  **Refresh the momentum**
+
+    $$\mathbf{p}_0\sim N_d(\mathbf{0},M).$$
+
+3.  **Compute the initial Hamiltonian**
+
+    $$H_{\mathrm{current}}
+    =U(\mathbf{q}_0)+K(\mathbf{p}_0).$$
+
+4.  **Perform numerical integration**
+
+    Apply $L$ leapfrog steps with step size $\epsilon$ and negate the
+    final momentum to obtain
+
+    $$(\mathbf{q}^*,\mathbf{p}^*)
+    =(\mathbf{q}_L,-\mathbf{p}_L).$$
+
+5.  **Compute the proposed Hamiltonian**
+
+    $$H_{\mathrm{proposed}}
+    =U(\mathbf{q}^*)+K(\mathbf{p}^*).$$
+
+6.  **Accept or reject the proposal**
+
+    Generate $u\sim\mathrm{Uniform}(0,1)$ and update
+
+    $$\mathbf{q}^{(t)}=
+    \begin{cases}
+    \mathbf{q}^*, &
+    \log u<H_{\mathrm{current}}-H_{\mathrm{proposed}},\\
+    \mathbf{q}^{(t-1)}, & \text{otherwise}.
+    \end{cases}$$
+
+7.  **Retain the position and discard the momentum.**
+
+The resulting sequence $\{\mathbf{q}^{(t)}\}_{t=1}^{T}$ forms a Markov
+chain with stationary distribution $\pi(\mathbf{q})$.
+
+Both momentum refreshment and the Metropolis-corrected Hamiltonian
+trajectory preserve the augmented target distribution. Their composition
+therefore preserves the augmented distribution, and marginalizing over
+momentum recovers the posterior distribution of interest.
+
+Under appropriate ergodicity conditions, posterior expectations can be
+approximated using the retained samples after discarding the first $B$
+warmup iterations,
+
+$$\boxed{
+E_{\pi}[g(\mathbf{q})]
+\approx
+\frac{1}{T-B}
+\sum_{t=B+1}^{T}g(\mathbf{q}^{(t)}).
+}$$
+
+## 3.5 Tuning Parameters and Limitations
+
+Although standard HMC can efficiently explore high-dimensional posterior
+distributions, its performance depends heavily on three tuning
+parameters.
+
+- **Step size** ($\epsilon$). Controls the accuracy of numerical
+  integration. Large step sizes may produce substantial energy errors,
+  low acceptance probabilities, and divergent trajectories. Small step
+  sizes improve numerical accuracy but increase the computational cost
+  required to achieve a given integration time.
+
+- **Number of leapfrog steps** ($L$). Determines the trajectory length
+  for a fixed step size. Short trajectories limit posterior exploration
+  and may reintroduce random-walk behavior, while excessively long
+  trajectories may revisit previously explored regions and waste
+  computational resources.
+
+- **Mass matrix** ($M$). Governs the relative movement across parameter
+  dimensions. An appropriately chosen mass matrix can improve sampling
+  efficiency by accommodating differences in posterior scales and
+  correlations.
+
+Selecting an appropriate combination of these tuning parameters can be
+challenging, particularly for hierarchical Bayesian models with complex
+posterior dependence and varying curvature.
+
+Furthermore, a fixed integration time may be insufficient in some
+regions of the posterior and unnecessarily long in others. This
+limitation motivates the development of the No-U-Turn Sampler (NUTS), an
+extension of HMC that dynamically determines trajectory length and
+reduces the need for manual tuning [@hoffmanGelman2014].
+
+# 4 The No-U-Turn Sampler (NUTS)
+
+One of the primary limitations of standard HMC is the requirement to
+specify the number of leapfrog steps $L$ in advance. If the trajectory
+is too short, successive samples may remain highly correlated.
+Conversely, if the trajectory is too long, the particle may begin to
+retrace its path, resulting in unnecessary computational effort.
+
+To address this limitation, Hoffman and Gelman developed the No-U-Turn
+Sampler (NUTS), an extension of HMC that dynamically determines the
+trajectory length at each iteration [@hoffmanGelman2014].
+
+Similar to standard HMC, NUTS begins by sampling a momentum vector and
+simulating Hamiltonian dynamics using the leapfrog integrator. However,
+NUTS progressively extends the trajectory either forward or backward,
+randomly choosing a direction at each expansion. The number of
+additional leapfrog steps doubles at each expansion,
+
+$$1,\;2,\;4,\;8,\;16,\;\ldots$$
+
+During this process, NUTS checks whether the trajectory has begun to
+turn back toward previously explored regions. This is known as the
+**U-turn criterion**. Once a U-turn is detected, further expansion is
+terminated to avoid unnecessary gradient evaluations.
+
+While standard HMC uses the final position of the trajectory as its
+proposal, Stan's implementation of NUTS selects a candidate from
+eligible states along the trajectory using a weighted sampling procedure
+based on their Hamiltonian energies [@betancourt2017conceptual].
+
+In addition to dynamically determining trajectory length, Stan
+automatically adapts two tuning parameters during warmup [@stanmanual].
+
+- **Step size** ($\epsilon$). Using a procedure known as dual averaging,
+  Stan adjusts the step size to achieve a specified target acceptance
+  statistic, balancing numerical accuracy and computational efficiency.
+
+- **Mass matrix** ($M$). Stan estimates the relative scales of the
+  posterior parameters and adjusts the mass matrix accordingly, allowing
+  the sampler to move more efficiently across different parameter
+  dimensions.
+
+After warmup, the step size and mass matrix remain fixed, while the
+trajectory length continues to vary across iterations.
+
+Although a detailed mathematical treatment of NUTS is beyond the scope
+of this report, we include its implementation through RStan as a
+benchmark against which the performance of manually implemented standard
+HMC and random-walk Metropolis-Hastings can be evaluated.
+
+# 5 Application: Hierarchical Bayesian Regression of Residential Radon
+
+## 5.1 Background and Research Objectives
+
+To demonstrate the practical application of Hamiltonian Monte Carlo, we
+consider the Minnesota residential radon dataset analyzed by Price,
+Nero, and Gelman (1996) in their paper *Bayesian Prediction of Mean
+Indoor Radon Concentrations for Minnesota Counties* [@price1996].
+
+The dataset contains residential radon measurements from 919 households
+distributed across 85 Minnesota counties. One of the primary statistical
+challenges associated with this dataset is the substantial imbalance in
+the number of observations across counties, with a median of only five
+observations per county.
+
+Estimating county-specific radon concentrations independently can
+therefore produce highly variable estimates, particularly for counties
+with few observations. Conversely, assuming that all counties share
+identical radon concentrations ignores potentially important
+geographical differences.
+
+Hierarchical Bayesian modeling provides a compromise through **partial
+pooling**, allowing counties to share information through a common
+population distribution while retaining county-specific characteristics.
+
+The original study investigated how much of the observed between-county
+variation in indoor radon concentrations could be explained by
+environmental and housing characteristics. In particular, the authors
+incorporated county-level surficial soil radium concentrations obtained
+from the National Uranium Resource Evaluation (NURE) program, together
+with housing characteristics such as basement availability and
+measurement location [@price1996].
+
+The authors found that log surficial radium concentration explained
+approximately 80% of the between-county variation in log geometric mean
+radon concentrations [@price1996].
+
+### 5.1.1 Modifications to the Original Analysis
+
+For the purposes of this report, we adopt a modified hierarchical
+regression model that retains the partial pooling structure of the
+original analysis while focusing on the computational challenges
+associated with posterior sampling.
+
+Several modifications are introduced.
+
+1.  **Omission of county-level environmental predictors.**
+
+    County-level soil radium concentrations and additional environmental
+    predictors are omitted. Instead, county-specific intercepts are
+    assumed to arise from a common population distribution,
+
+    $$\alpha_c \mid \mu_\alpha,\sigma_\alpha
+    \sim N(\mu_\alpha,\sigma_\alpha^2).$$
+
+2.  **County-specific floor effects.**
+
+    The measurement location is represented by a binary floor indicator
+    $x_i$. Both the baseline log radon concentration and the effect of
+    measurement location are allowed to vary across counties.
+
+    $$\beta_c \mid \mu_\beta,\sigma_\beta
+    \sim N(\mu_\beta,\sigma_\beta^2).$$
+
+    This allows the relationship between floor level and radon
+    concentration to differ geographically.
+
+3.  **Conditional independence of county effects.**
+
+    For computational simplicity, county-specific intercepts and slopes
+    are assumed to be conditionally independent given their respective
+    hyperparameters.
+
+    $$\begin{pmatrix}
+    \alpha_c\\
+    \beta_c
+    \end{pmatrix}
+    \sim N_2\left(
+    \begin{pmatrix}
+    \mu_\alpha\\
+    \mu_\beta
+    \end{pmatrix},
+    \begin{pmatrix}
+    \sigma_\alpha^2 & 0\\
+    0 & \sigma_\beta^2
+    \end{pmatrix}
+    \right).$$
+
+    Consequently, an additional correlation parameter between
+    county-specific intercepts and slopes is unnecessary.
+
+4.  **Prior specification and reparameterization.**
+
+    Independent standard normal priors are assigned to the
+    population-level means, while independent half-Cauchy priors with
+    unit scale are assigned to the standard deviations.
+
+    Furthermore, a non-centered parameterization is employed to reduce
+    posterior dependence between county-specific effects and their
+    corresponding population-level parameters. Positive scale parameters
+    are logarithmically transformed to facilitate sampling in an
+    unconstrained parameter space.
+
+These modifications result in a hierarchical Bayesian model containing
+175 unknown parameters,
+
+$$\boxed{
+d=
+\underbrace{85}_{\text{County intercepts}}
++
+\underbrace{85}_{\text{County slopes}}
++
+\underbrace{2}_{\text{Population means}}
++
+\underbrace{3}_{\text{Standard deviations}}
+=175.
+}$$
+
+### 5.1.2 Computational Objective
+
+The primary objective of the present application is to examine how
+different MCMC algorithms perform when sampling from the same
+high-dimensional hierarchical posterior distribution.
+
+Specifically, we compare three sampling algorithms.
+
+1.  Random-Walk Metropolis-Hastings (MH).
+2.  Classical Hamiltonian Monte Carlo (HMC).
+3.  The No-U-Turn Sampler (NUTS) implemented through RStan.
+
+All three algorithms target the same posterior distribution using the
+same prior specifications and non-centered parameterization.
+
+Their performance is evaluated in terms of convergence, autocorrelation,
+effective sample size (ESS), and computational efficiency measured by
+effective sample size per second.
+
+The combination of high dimensionality, sparse county-level
+observations, and dependence among hierarchical parameters makes this
+dataset particularly suitable for illustrating the computational
+advantages and limitations of gradient-based MCMC methods.
+
+## 5.2 Data Preparation
+
+We use the Minnesota radon data [@radonData]. We follow the
+varying-intercept, varying-slope example of Wiecki and Elbers
+[@wiecki2014]. The file already contains log radon concentrations. We
+retain the measurement floor and county and omit the county-level
+uranium predictor.
+
+For household $i$, let $y_i$ denote the recorded log radon
+concentration, $x_i$ the floor indicator ($0$ for basement and $1$ for
+first floor), and $c_i \in \{1,\ldots,C\}$ the county index. We retain
+the county names so that each index can be matched to its county.
+
+```{r part-1}
+set.seed(538)
+
+data <- read.csv(
+  "https://raw.githubusercontent.com/roualdes/data/master/radon.csv"
+)
+
+y <- data$log_radon
+x <- data$floor
+county_id <- factor(data$county)
+county_names <- levels(county_id)
+county <- as.integer(county_id)
+
+n <- length(y)
+C <- length(county_names)
+d <- 2 * C + 5
+
+stopifnot(all(is.finite(y)), all(x %in% 0:1), !anyNA(county))
+
+by_floor <- table(county_id, factor(x, levels = 0:1))
+
+# Compute the county and floor summaries once for both manual samplers.
+n0 <- as.numeric(by_floor[, 1])
+n1 <- as.numeric(by_floor[, 2])
+ysum <- unname(rowsum(cbind(y * (1 - x), y * x), county))
+# Empty groups have weight zero. Avoid dividing by zero in those groups.
+m0 <- ysum[, 1] / pmax(n0, 1)
+m1 <- ysum[, 2] / pmax(n1, 1)
+group_mean <- ifelse(x == 0, m0[county], m1[county])
+within_ss <- sum((y - group_mean)^2)
+normal_const <- -0.5 * n * log(2 * pi)
+
+cat("Households:", n, "\nCounties:", C, "\nParameters:", d, "\n")
+cat("Median households per county:", median(rowSums(by_floor)), "\n")
+cat("Counties with only basement measurements:",
+    sum(by_floor[, 2] == 0), "\n")
+```
+
+The sample contains 919 households in 85 counties, with a median of five
+households per county. In 25 counties, all measurements were taken in
+basements. For these counties, $x_i=0$ for every observation, so the
+county's likelihood contains no information about its own floor effect.
+
+## 5.3 Hierarchical Model Specification
+
+### 5.3.1 Household observations
+
+Conditional on the county effects and a common residual standard
+deviation $\sigma$, we assume that household measurements are
+independent with
+
+$$y_i \mid \alpha_{c_i},\beta_{c_i},\sigma
+\sim N(\alpha_{c_i}+\beta_{c_i}x_i,\sigma^2),
+\qquad i=1,\ldots,n.$$
+
+For a household in county $c$, the expected log radon concentration is
+$\alpha_c$ in the basement and $\alpha_c+\beta_c$ on the first floor.
+Thus, a negative $\beta_c$ indicates lower expected log radon on the
+first floor. On the original scale, $\exp(\beta_c)$ is the ratio of the
+two fitted geometric means, first floor relative to basement.
+
+### 5.3.2 County effects
+
+For each county $c=1,\ldots,C$, we assume
+
+$$\begin{aligned}
+\alpha_c \mid \mu_\alpha,\sigma_\alpha
+&\sim N(\mu_\alpha,\sigma_\alpha^2),\\
+\beta_c \mid \mu_\beta,\sigma_\beta
+&\sim N(\mu_\beta,\sigma_\beta^2).
+\end{aligned}$$
+
+Given the population means and standard deviations, the county effects
+are independent across counties, and the intercept and slope have
+independent priors within each county. Observations from the same county
+can still induce posterior dependence between its two coefficients.
+
+The shared distributions allow counties to borrow information. For a
+county with only basement observations, the conditional posterior of
+$\beta_c$ given $\mu_\beta$ and $\sigma_\beta$ remains
+$N(\mu_\beta,\sigma_\beta^2)$. The other counties inform these two
+hyperparameters, so the model can still estimate the missing floor
+contrast while retaining uncertainty about its value.
+
+## 5.4 Parameter Interpretation and Prior Selection
+
+| Quantity | Interpretation |
+|:------------------------|:----------------------------------------------|
+| $\alpha_c$ | Expected basement log radon in county $c$ |
+| $\beta_c$ | First-floor minus basement difference in expected log radon in county $c$ |
+| $\mu_\alpha$ | Mean basement log radon across the population of counties |
+| $\mu_\beta$ | Mean floor effect across the population of counties |
+| $\sigma_\alpha$ | Between-county standard deviation of basement log radon means |
+| $\sigma_\beta$ | Between-county standard deviation of floor effects |
+| $\sigma$ | Residual standard deviation among households at the same floor level within a county |
+
+: Parameters of the hierarchical radon model on the log concentration
+scale.
+
+The four hyperparameters
+$\mu_\alpha,\mu_\beta,\sigma_\alpha,\sigma_\beta$ describe the
+distribution of county effects. The fifth global parameter, $\sigma$,
+describes residual variation at the household level. We assign the
+following mutually independent priors.
+
+$$\begin{aligned}
+\mu_\alpha,\mu_\beta &\sim N(0,1),\\
+\sigma_\alpha,\sigma_\beta,\sigma &\sim \operatorname{HalfCauchy}(0,1).
+\end{aligned}$$
+
+**Population means.** Centering $\mu_\beta$ at zero gives equal prior
+probability to positive and negative average floor effects. A standard
+deviation of one log unit puts approximately 95% of the prior
+probability for $\exp(\mu_\beta)$ between $0.14$ and $7.10$. This
+permits substantial differences between floors. For $\mu_\alpha$, the
+same prior centers $\exp(\mu_\alpha)$ at a median of one in the original
+measurement units. This choice depends on the units used to record
+radon.
+
+**Standard deviations.** We assign independent half-Cauchy$(0,1)$ priors
+to $\sigma_\alpha$, $\sigma_\beta$, and $\sigma$. Each prior has support
+on positive values and a median of one log unit. For the two
+county-level scales, the density near zero allows substantial pooling,
+while the heavy tail accommodates large differences across counties.
+This flexibility matters especially for $\sigma_\beta$ because many
+counties have few first-floor measurements. The residual scale $\sigma$
+describes variation among households in the same county and floor
+category. Section 5.6.3 derives the Jacobian adjustment for the log
+transformation of each scale.
+
+## 5.5 Non-Centered Parameterization and Neal's Funnel
+
+In the centered model, the conditional spread of the county slopes is
+$\sigma_\beta$. When $\sigma_\beta$ is close to zero, all 85 slopes must
+lie close to $\mu_\beta$. At larger values, the slopes can spread out.
+This change in width creates a geometry similar to Neal's funnel
+[@betancourtGirolami2015]. A leapfrog step size that works in a wide
+region may be too large in a narrow region.
+
+We use a non-centered parameterization because many county effects are
+weakly informed by the data [@stanEfficiency]. We introduce independent
+standard normal variables and reconstruct the county effects as
+
+$$\begin{aligned}
+z_{\alpha,c},z_{\beta,c}&\sim N(0,1),\\
+\alpha_c &= \mu_\alpha+\sigma_\alpha z_{\alpha,c},\\
+\beta_c &= \mu_\beta+\sigma_\beta z_{\beta,c}.
+\end{aligned}$$
+
+For example, when $\sigma_\beta$ decreases, the prior standard deviation
+of $z_{\beta,c}$ remains one. This can reduce posterior dependence while
+preserving the original model for the county effects.
+
+Separately, we transform the three positive standard deviations to the
+real line,
+
+$$\eta_\alpha=\log\sigma_\alpha,\qquad
+\eta_\beta=\log\sigma_\beta,\qquad
+\eta_\sigma=\log\sigma.$$
+
+All three samplers use the same ordering of the unconstrained
+coordinates,
+
+$$\mathbf q =
+(\mathbf z_\alpha^\top,\mathbf z_\beta^\top,
+\mu_\alpha,\mu_\beta,\eta_\alpha,\eta_\beta,\eta_\sigma)^\top
+\in \mathbb R^{175}.$$
+
+There are $2(85)=170$ standardized county effects, two population means,
+and three log standard deviations. The reconstructed intercepts and
+slopes are deterministic functions of $\mathbf q$.
+
+## 5.6 Derivation of the Unnormalized Log Posterior
+
+### 5.6.1 Likelihood
+
+Conditioning on the observed floors and county indices throughout,
+define the fitted mean $m_i$ and residual $e_i$ by
+
+$$\begin{aligned}
+m_i &= \mu_\alpha + e^{\eta_\alpha}z_{\alpha,c_i}
+     + (\mu_\beta + e^{\eta_\beta}z_{\beta,c_i})x_i,\\
+e_i &= y_i-m_i.
+\end{aligned}$$
+
+By conditional independence, the likelihood is
+
+$$p(\mathbf y\mid\mathbf q)
+=(2\pi\sigma^2)^{-n/2}
+\exp\left(-\frac{1}{2\sigma^2}\sum_{i=1}^n e_i^2\right).$$
+
+Substituting $\sigma=e^{\eta_\sigma}$ and dropping constants independent
+of $\mathbf q$ gives
+
+$$\ell_{\mathrm{lik}}(\mathbf q)
+=-n\eta_\sigma-\frac{1}{2e^{2\eta_\sigma}}\sum_{i=1}^n e_i^2.$$
+
+### 5.6.2 Joint prior
+
+Let $\mathcal J=\{\alpha,\beta,\sigma\}$. Under the non-centered
+parameterization, the joint prior factorizes as
+
+$$\begin{aligned}
+p(\mathbf q)
+&=\left[\prod_{c=1}^{C}p(z_{\alpha,c})p(z_{\beta,c})\right]
+  p(\mu_\alpha)p(\mu_\beta)
+  \prod_{j\in\mathcal J}p(\eta_j).
+\end{aligned}$$
+
+The independent standard normal terms contribute
+
+$$\ell_{\mathrm{normal}}(\mathbf q)
+=-\frac12\left[
+\sum_{c=1}^{C}(z_{\alpha,c}^2+z_{\beta,c}^2)
++\mu_\alpha^2+\mu_\beta^2\right].$$
+
+### 5.6.3 Jacobian adjustment for the scales
+
+For any of the three standard deviations, write $s=e^\eta$. Its
+half-Cauchy density is $p(s)=2/[\pi(1+s^2)]$ for $s>0$. Applying the
+change-of-variables formula gives
+
+$$p(\eta)=p_s(e^\eta)\left|\frac{d e^\eta}{d\eta}\right|
+=\frac{2e^\eta}{\pi(1+e^{2\eta})}.$$
+
+The resulting contribution to the log posterior is
+
+$$\ell_{\mathrm{scale}}(\mathbf q)
+=\sum_{j\in\mathcal J}
+\left[\eta_j-\log(1+e^{2\eta_j})\right].$$
+
+The $+\eta_j$ term is the log Jacobian for each scale. We specify the
+standard normal priors directly on the $z$ variables, so reconstructing
+the county effects requires no further adjustment.
+
+### 5.6.4 Combined log posterior
+
+By Bayes' theorem, $p(\mathbf q\mid\mathbf y)$ is proportional to
+$p(\mathbf y\mid\mathbf q)p(\mathbf q)$. The marginal likelihood is
+constant with respect to $\mathbf q$. Therefore, up to an additive
+constant, the log posterior is
+
+$$\boxed{\ell(\mathbf q)=\ell_{\mathrm{lik}}(\mathbf q)
++\ell_{\mathrm{normal}}(\mathbf q)+\ell_{\mathrm{scale}}(\mathbf q).}$$
+
+The three terms correspond to `ll`, `lp1`, and `lp2` in the R function.
+We keep the Gaussian constant $-n\log(2\pi)/2$ so that the log
+likelihood agrees with the sum of the household log densities.
+
+**Using sufficient statistics.** All homes in county $c$ on floor $f$
+share the fitted mean $m_{cf}=\alpha_c+f\beta_c$. Let $n_{cf}$ and
+$\bar y_{cf}$ denote the count and observed mean for that group. For
+each nonempty group,
+
+$$\sum_{i:c_i=c,\,x_i=f}(y_i-m_{cf})^2
+=\sum_{i:c_i=c,\,x_i=f}(y_i-\bar y_{cf})^2
++n_{cf}(\bar y_{cf}-m_{cf})^2.$$
+
+Section 5.2 computes the counts, group means and total within-group sum
+of squares (`within_ss`) once. We retain `within_ss` because the
+residual scale $\sigma$ is unknown. At each evaluation, only the fitted
+means in the second term change. This gives the same Gaussian likelihood
+using two vectors of 85 group means. Empty groups contribute zero.
+
+```{r part-2}
+logpost <- function(q) {
+  za <- q[1:C]
+  zb <- q[(C + 1):(2 * C)]
+  mu_a <- q[2 * C + 1]
+  mu_b <- q[2 * C + 2]
+  eta <- q[2 * C + (3:5)]
+  scales <- exp(eta)
+
+  if (any(!is.finite(scales)) || any(scales == 0)) return(-Inf)
+
+  a <- mu_a + scales[1] * za
+  b <- mu_b + scales[2] * zb
+  r0 <- m0 - a
+  r1 <- m1 - a - b
+  rss <- within_ss + sum(n0 * r0^2 + n1 * r1^2)
+
+  ll <- normal_const - n * eta[3] - 0.5 * rss / scales[3]^2
+  lp1 <- -0.5 * sum(c(za, zb, mu_a, mu_b)^2)
+  lp2 <- sum(eta - log1p(scales^2))
+
+  ll + lp1 + lp2
+}
+```
+
+## 5.7 Analytical Gradient of the Log Posterior
+
+The potential energy is $U(\mathbf q)=-\ell(\mathbf q)$ up to a
+constant. Thus, the momentum update in Section 3 uses
+$-\nabla U(\mathbf q)=\nabla\ell(\mathbf q)$.
+
+For each county $c$, define two sums of residuals,
+
+$$A_c=\frac{1}{\sigma^2}\sum_{i:c_i=c}e_i,\qquad
+B_c=\frac{1}{\sigma^2}\sum_{i:c_i=c}x_i e_i.$$
+
+Since $\partial\ell_{\mathrm{lik}}/\partial m_i=e_i/\sigma^2$, $A_c$ is
+the likelihood derivative with respect to $\alpha_c$ and $B_c$ is the
+derivative with respect to $\beta_c$. Only first-floor observations
+contribute to $B_c$. Applying the chain rule and adding the standard
+normal prior derivatives gives
+
+$$\begin{aligned}
+\frac{\partial\ell}{\partial z_{\alpha,c}}
+&=\sigma_\alpha A_c-z_{\alpha,c}, &
+\frac{\partial\ell}{\partial z_{\beta,c}}
+&=\sigma_\beta B_c-z_{\beta,c},\\
+\frac{\partial\ell}{\partial\mu_\alpha}
+&=\sum_{c=1}^C A_c-\mu_\alpha, &
+\frac{\partial\ell}{\partial\mu_\beta}
+&=\sum_{c=1}^C B_c-\mu_\beta.
+\end{aligned}$$
+
+For a transformed scale, the derivative of its log prior is
+
+$$h(\eta)=\frac{d}{d\eta}\left[\eta-\log(1+e^{2\eta})\right]
+=1-\frac{2e^{2\eta}}{1+e^{2\eta}}.$$
+
+For example, $\partial\alpha_c/\partial\eta_\alpha=
+\sigma_\alpha z_{\alpha,c}$. Using this identity for the county effects
+and differentiating the Gaussian likelihood with respect to the residual
+log scale yields
+
+$$\begin{aligned}
+\frac{\partial\ell}{\partial\eta_\alpha}
+&=\sigma_\alpha\sum_{c=1}^C z_{\alpha,c}A_c+h(\eta_\alpha),\\
+\frac{\partial\ell}{\partial\eta_\beta}
+&=\sigma_\beta\sum_{c=1}^C z_{\beta,c}B_c+h(\eta_\beta),\\
+\frac{\partial\ell}{\partial\eta_\sigma}
+&=-n+\frac{1}{\sigma^2}\sum_{i=1}^n e_i^2+h(\eta_\sigma).
+\end{aligned}$$
+
+For the gradient, let $r_{c0}=\bar y_{c0}-\alpha_c$ and
+$r_{c1}=\bar y_{c1}-\alpha_c-\beta_c$. Each group's residuals sum to its
+count times its mean residual. Thus,
+
+$$A_c=\frac{n_{c0}r_{c0}+n_{c1}r_{c1}}{\sigma^2},\qquad
+B_c=\frac{n_{c1}r_{c1}}{\sigma^2}.$$
+
+The counts and observed means stay fixed. Each leapfrog step updates
+$A_c$, $B_c$ and the residual sum of squares using the current
+parameters. The gradient follows the coordinate order of $\mathbf q$.
+
+```{r part-3}
+grad_logpost <- function(q) {
+  za <- q[1:C]
+  zb <- q[(C + 1):(2 * C)]
+  mu_a <- q[2 * C + 1]
+  mu_b <- q[2 * C + 2]
+  eta <- q[2 * C + (3:5)]
+  scales <- exp(eta)
+  sa <- scales[1]
+  sb <- scales[2]
+  v <- scales[3]^2
+
+  a <- mu_a + sa * za
+  b <- mu_b + sb * zb
+  r0 <- m0 - a
+  r1 <- m1 - a - b
+
+  # County residual totals for basements and first floors
+  U0 <- n0 * r0
+  U1 <- n1 * r1
+  A <- (U0 + U1) / v
+  B <- U1 / v
+  rss <- within_ss + sum(U0 * r0 + U1 * r1)
+
+  # Derivatives of the three transformed half-Cauchy priors
+  h <- 1 - 2 * scales^2 / (1 + scales^2)
+
+  g_za <- sa * A - za
+  g_zb <- sb * B - zb
+  g_mu_a <- sum(A) - mu_a
+  g_mu_b <- sum(B) - mu_b
+  g_eta_a <- sa * sum(za * A) + h[1]
+  g_eta_b <- sb * sum(zb * B) + h[2]
+  g_eta_s <- -n + rss / v + h[3]
+
+  unname(c(g_za, g_zb, g_mu_a, g_mu_b,
+           g_eta_a, g_eta_b, g_eta_s))
+}
+```
+
+### 5.7.1 Numerical check
+
+Before running HMC, we compare each analytical derivative with a central
+finite difference of `logpost` at a nonzero test point. This checks the
+implementation at that point, including the order of the coordinates.
+The check runs once, outside the sampling time.
+
+```{r radon-gradient-check}
+q_test <- 0.2 * sin(seq_len(d))
+step <- 1e-5
+g_num <- vapply(seq_len(d), function(j) {
+  delta <- numeric(d)
+  delta[j] <- step
+  (logpost(q_test + delta) - logpost(q_test - delta)) / (2 * step)
+}, numeric(1))
+
+g_exact <- grad_logpost(q_test)
+err <- max(abs(g_num - g_exact) / pmax(1, abs(g_num), abs(g_exact)))
+cat("Maximum scaled gradient error:", signif(err, 3), "\n")
+stopifnot(is.finite(err), err < 1e-5)
+```
+
+## 5.8 Implementation of the Sampling Algorithms
+
+All three methods use the same observations, priors and non-centered
+model. The two manual samplers evaluate `logpost` in R. RStan compiles
+the model and computes its gradients by automatic differentiation. These
+implementation differences also affect the runtime comparison.
+
+### 5.8.1 Random-Walk Metropolis-Hastings
+
+At each iteration, the sampler proposes a simultaneous change to all $d$
+coordinates, $\mathbf q^*=\mathbf q+\mathbf u$, where
+$\mathbf u\sim N_d(\mathbf 0,s^2 I_d)$. Because the proposal is
+symmetric, the log acceptance ratio is
+$\ell(\mathbf q^*)-\ell(\mathbf q)$. A rejection leaves the chain at its
+current position, which is recorded again.
+
+```{r part-4}
+MH <- function(T, init, s) {
+  q <- init
+  lp <- logpost(q)
+  stopifnot(is.finite(lp), is.finite(s), s > 0)
+  samples <- matrix(0, T, length(q))
+  accept <- logical(T)
+
+  for (t in seq_len(T)) {
+    q_star <- q + rnorm(length(q), 0, s)
+    lp_star <- logpost(q_star)
+    log_r <- lp_star - lp
+
+    if (is.finite(log_r) && log(runif(1)) < log_r) {
+      q <- q_star
+      lp <- lp_star
+      accept[t] <- TRUE
+    }
+    samples[t, ] <- q
+  }
+  list(samples = samples, accept = accept)
+}
+```
+
+### 5.8.2 Classical Hamiltonian Monte Carlo
+
+We implement the algorithm from Section 3 with $M=I_d$. Each iteration
+starts with a fresh momentum $\mathbf p\sim N_d(\mathbf 0,I_d)$ and uses
+the Hamiltonian
+
+$$H(\mathbf q,\mathbf p)=-\ell(\mathbf q)+\tfrac12\mathbf p^\top\mathbf p.$$
+
+The sampler takes $L$ leapfrog steps of size $\epsilon$ and reverses the
+final momentum. Adjacent half steps in momentum are combined into one
+full step. We record the energy change $\Delta H$ before the acceptance
+decision. A nonfinite trajectory is rejected and flagged separately, so
+a numerical failure can be distinguished from an ordinary Metropolis
+rejection.
+
+```{r part-5}
+HMC <- function(T, init, epsilon, L) {
+  q <- init
+  stopifnot(is.finite(logpost(q)), all(is.finite(grad_logpost(q))),
+            is.finite(epsilon), epsilon > 0, is.finite(L),
+            L >= 1, L == floor(L))
+
+  samples <- matrix(0, T, length(q))
+  accept <- logical(T)
+  delta_H <- rep(NA_real_, T)
+
+  for (t in seq_len(T)) {
+    p <- rnorm(length(q))
+    H_current <- -logpost(q) + sum(p^2) / 2
+
+    q_star <- q
+    p_star <- p + (epsilon / 2) * grad_logpost(q)
+    valid <- TRUE
+
+    for (l in seq_len(L)) {
+      q_star <- q_star + epsilon * p_star
+      g <- grad_logpost(q_star)
+      if (any(!is.finite(g))) {
+        valid <- FALSE
+        break
+      }
+      if (l < L) p_star <- p_star + epsilon * g
+    }
+
+    if (valid) {
+      p_star <- -(p_star + (epsilon / 2) * g)
+      H_proposed <- -logpost(q_star) + sum(p_star^2) / 2
+      delta_H[t] <- H_proposed - H_current
+
+      if (is.finite(delta_H[t]) && log(runif(1)) < -delta_H[t]) {
+        q <- q_star
+        accept[t] <- TRUE
+      }
+    }
+    samples[t, ] <- q
+  }
+  list(samples = samples, accept = accept, delta_H = delta_H,
+       nonfinite = !is.finite(delta_H))
+}
+```
+
+### 5.8.3 No-U-Turn Sampler in RStan
+
+Section 4 describes how NUTS chooses the trajectory length. Here we
+specify the same model in Stan. The three standard deviations have a
+lower bound of zero. Applying a Cauchy density on this support gives the
+half-Cauchy prior up to a constant. Stan's constraint transformations
+automatically include the log Jacobian derived in Section 5.6.3
+[@stanmanual].
+
+The `generated quantities` block saves the log scales for comparison
+with the manual samplers. These quantities add no sampling dimensions.
+We compiled the model separately with `rstan::stan_model()` and saved it
+in `radon_stan_model.rds`. Knitting loads the saved model and its
+recorded setup time. The Stan program above the loading step documents
+the specification. If that program changes, the saved model must also be
+rebuilt before sampling.
+
+```{r stan-model}
+stan_code <- "
+data {
+  int<lower=1> n;
+  int<lower=1> C;
+  vector[n] y;
+  vector[n] x;
+  array[n] int<lower=1, upper=C> county;
+}
+parameters {
+  vector[C] z_alpha;
+  vector[C] z_beta;
+  real mu_alpha;
+  real mu_beta;
+  real<lower=0> sigma_alpha;
+  real<lower=0> sigma_beta;
+  real<lower=0> sigma;
+}
+transformed parameters {
+  vector[C] alpha = mu_alpha + sigma_alpha * z_alpha;
+  vector[C] beta = mu_beta + sigma_beta * z_beta;
+}
+model {
+  z_alpha ~ std_normal();
+  z_beta ~ std_normal();
+  mu_alpha ~ std_normal();
+  mu_beta ~ std_normal();
+  sigma_alpha ~ cauchy(0, 1);
+  sigma_beta ~ cauchy(0, 1);
+  sigma ~ cauchy(0, 1);
+  y ~ normal(alpha[county] + beta[county] .* x, sigma);
+}
+generated quantities {
+  real eta_alpha = log(sigma_alpha);
+  real eta_beta = log(sigma_beta);
+  real eta_sigma = log(sigma);
+}
+"
+
+stan_data <- list(n = n, C = C, y = y, x = x, county = county)
+compiled <- readRDS("radon_stan_model.rds")
+stan_mod <- compiled$model
+compile_time <- compiled$time
+```
+
+## 5.9 Sampler Tuning and Experimental Design
+
+We ask two questions. Can each sampler explore the same 175-dimensional
+posterior from four different starting positions? For samplers that pass
+the diagnostic checks, how much information do we obtain per second?
+
+### 5.9.1 Starting positions and iteration budget
+
+We draw four initial vectors independently from
+$N_d(\mathbf 0,0.5^2 I_d)$. Each method uses the same four vectors, so
+chain $k$ starts from the same point across methods. We run each chain
+for 4,000 iterations and discard the first 1,000. This leaves 3,000
+draws per chain and 12,000 draws per method. The manual samplers keep
+their settings fixed throughout. Stan adapts its step size and diagonal
+metric during warmup.
+
+```{r radon-design}
+stopifnot(d == 2 * C + 5, is.function(HMC), is.function(MH))
+n_chains <- 4L
+n_iter <- 4000L
+burn <- 1000L
+keep <- seq.int(burn + 1L, n_iter)
+n_keep <- length(keep)
+global_names <- c("mu_alpha", "mu_beta", "eta_alpha",
+                  "eta_beta", "eta_sigma")
+param_names <- c(paste0("z_alpha_", 1:C),
+                 paste0("z_beta_", 1:C), global_names)
+set.seed(538)
+inits <- lapply(seq_len(n_chains), function(k) rnorm(d, 0, 0.5))
+tab <- function(x, digits = 3, caption) {
+  knitr::kable(x, format = "pipe", digits = digits,
+               row.names = FALSE, caption = caption)
+}
+fmt <- function(x, digits = 2) formatC(x, digits = digits, format = "f")
+```
+
+### 5.9.2 Pilot tuning
+
+For random-walk MH, we target an acceptance rate near 0.234, following
+Roberts, Gelman, and Gilks [@roberts1997]. For leapfrog HMC, Beskos et
+al. [@beskos2013] obtained an asymptotic optimum of approximately 0.651
+for a class of product targets at fixed integration time. Both
+benchmarks depend on assumptions that our hierarchical posterior need
+not satisfy.
+
+We use a more conservative initial target of 0.80 for classical HMC to
+limit numerical error. For each candidate, we run 2,000 iterations from
+the zero vector and calculate acceptance over the last 1,000. We select
+the candidate closest to each target. In the HMC pilot, $L=30$, so
+changing $\epsilon$ also changes the integration time $L\epsilon$.
+
+```{r radon-pilot}
+set.seed(538)
+pilot <- 2000L
+last_half <- (pilot / 2 + 1):pilot
+start <- numeric(d)
+s_grid <- c(0.005, 0.01, 0.02, 0.03, 0.05, 0.1)
+eps_grid <- c(0.0025, 0.005, 0.01, 0.02, 0.03)
+tune_mh <- system.time({
+  mh_rate <- sapply(s_grid, function(s) {
+    mean(MH(pilot, start, s)$accept[last_half])
+  })
+})[["elapsed"]]
+tune_hmc <- system.time({
+  hmc_rate <- sapply(eps_grid, function(e) {
+    mean(HMC(pilot, start, e, 30L)$accept[last_half])
+  })
+})[["elapsed"]]
+s_opt <- s_grid[which.min(abs(mh_rate - 0.234))]
+eps_pilot <- eps_grid[which.min(abs(hmc_rate - 0.80))]
+pilot_table <- data.frame(
+  Method = rep(c("MH", "HMC"), c(length(s_grid), length(eps_grid))),
+  Scale = c(s_grid, eps_grid), Acceptance = c(mh_rate, hmc_rate)
+)
+```
+
+```{r radon-pilot-table, echo=FALSE}
+tab(pilot_table, 4,
+    caption = "Pilot acceptance rates for MH and HMC.")
+```
+
+The scale column gives the proposal standard deviation for MH and the
+leapfrog step size for HMC. The pilot selected $s=`r s_opt`$ for MH and
+$\epsilon=`r eps_pilot`$ for HMC. A pilot starting at one point can miss
+numerical problems encountered elsewhere. We therefore examine
+acceptance separately for all four chains.
+
+### 5.9.3 Fixed-length HMC sensitivity experiment
+
+The initial four-chain run exposed a problem with the original HMC
+settings. We retain that run as a sensitivity analysis. For the main
+comparison, we use a smaller step size and increase the number of
+leapfrog steps to preserve the integration time,
+
+$$\underbrace{0.03 \times 30}_{\text{Original HMC}}
+= \underbrace{0.02 \times 45}_{\text{Revised HMC}} = 0.9.$$
+
+Both runs use $M=I_d$. The revised configuration uses 50% more leapfrog
+steps per trajectory. We chose it after inspecting the original run, so
+the comparison is exploratory. We retain the accept/reject decisions and
+energy errors during warmup as well as sampling to identify when a chain
+stops moving.
+
+```{r radon-run-manual}
+run_manual <- function(.sampler, .seed, ...) {
+  set.seed(.seed)
+  draws <- array(NA_real_, c(n_keep, n_chains, d),
+                 dimnames = list(NULL, NULL, param_names))
+  accepted <- matrix(FALSE, n_iter, n_chains)
+  energy <- matrix(NA_real_, n_iter, n_chains)
+  elapsed <- system.time({
+    for (k in seq_len(n_chains)) {
+      fit <- .sampler(n_iter, inits[[k]], ...)
+      draws[, k, ] <- fit$samples[keep, ]
+      accepted[, k] <- fit$accept
+      if (!is.null(fit$delta_H)) energy[, k] <- fit$delta_H
+    }
+  })[["elapsed"]]
+  list(draws = draws, accepted = accepted, delta_H = energy,
+       acceptance = colMeans(accepted[keep, , drop = FALSE]),
+       elapsed = elapsed)
+}
+
+fit_mh <- run_manual(MH, 538, s = s_opt)
+fit_old <- run_manual(HMC, 539, epsilon = 0.03, L = 30L)
+fit_hmc <- run_manual(HMC, 539, epsilon = 0.02, L = 45L)
+```
+
+### 5.9.4 NUTS and comparable posterior draws
+
+We exponentiate the three initial log scales because RStan expects
+initial values on the constrained scale. We set `adapt_delta` to 0.90
+and the maximum tree depth to 10. We run chains sequentially for all
+methods and measure elapsed time including warmup. We time the manual
+pilot runs separately and report the setup time stored with the Stan
+model.
+
+```{r radon-run-nuts, message=FALSE, results='hide'}
+stan_inits <- lapply(inits, function(q) {
+  list(z_alpha = q[1:C], z_beta = q[C + seq_len(C)],
+       mu_alpha = q[2*C + 1], mu_beta = q[2*C + 2],
+       sigma_alpha = exp(q[2*C + 3]),
+       sigma_beta = exp(q[2*C + 4]), sigma = exp(q[2*C + 5]))
+})
+time_nuts <- system.time({
+  fit_nuts <- rstan::sampling(
+    stan_mod, data = stan_data, init = stan_inits,
+    chains = n_chains, iter = n_iter, warmup = burn,
+    seed = 538, cores = 1, algorithm = "NUTS", refresh = 0,
+    control = list(adapt_delta = 0.90, max_treedepth = 10)
+  )
+})[["elapsed"]]
+```
+
+We preserve the order of draws within each chain and extract the same
+175 coordinates for all methods. This excludes the reconstructed county
+effects from the diagnostic counts and avoids counting any scale twice.
+
+```{r radon-align}
+stan_names <- c(paste0("z_alpha[", 1:C, "]"),
+                paste0("z_beta[", 1:C, "]"), global_names)
+z_nuts <- rstan::extract(fit_nuts, permuted = FALSE,
+                         inc_warmup = FALSE)
+z_nuts <- z_nuts[, , stan_names, drop = FALSE]
+dimnames(z_nuts)[[3]] <- param_names
+chains <- list(MH = fit_mh$draws, HMC = fit_hmc$draws,
+               NUTS = z_nuts)
+for (a in chains) {
+  stopifnot(all(dim(a) == c(n_keep, n_chains, d)),
+            all(is.finite(a)))
+}
+```
+
+# 6 Results and Discussion
+
+## 6.1 Sensitivity of Classical HMC to Step Size
+
+Appendix A contains the plotting and diagnostic code. The table reports
+the percentage of post-warmup proposals accepted by each manual sampler.
+The last row pools all four equally long chains.
+
+```{r radon-acceptance}
+rates <- 100 * cbind(MH = fit_mh$acceptance,
+                     Original = fit_old$acceptance,
+                     Revised = fit_hmc$acceptance)
+tab(data.frame(Chain = c(as.character(1:n_chains), "Overall"),
+               rbind(rates, colMeans(rates))), 2,
+    caption = "Post-warmup acceptance by chain (percent).")
+```
+
+The overall post-warmup acceptance rate for the original HMC run was
+`r fmt(mean(rates[, "Original"]), 1)`%. To investigate what this average
+conceals, we examine chain 2, which failed to move after warmup in the
+initial experiment. For each proposal, $\Delta H$ is the proposed
+Hamiltonian minus the current Hamiltonian.
+
+```{r radon-energy}
+k <- 2L
+moves <- which(fit_old$accepted[, k])
+last_move <- max(c(0L, moves))
+stuck <- last_move <= burn
+energy_summary <- function(fit) {
+  dh <- fit$delta_H[keep, k]
+  ok <- is.finite(dh)
+  q <- if (any(ok)) quantile(dh[ok], c(0, .5, 1)) else rep(NA, 3)
+  c(Accepted = sum(fit$accepted[keep, k]),
+    Nonfinite = sum(!ok), Min = unname(q[1]),
+    Median = unname(q[2]), Max = unname(q[3]))
+}
+energy_table <- rbind(Original = energy_summary(fit_old),
+                      Revised = energy_summary(fit_hmc))
+tab(data.frame(Run = rownames(energy_table), energy_table), 2,
+    caption = "Energy errors for chain 2 after warmup.")
+best <- min(1, exp(-energy_table[1, "Min"]))
+```
+
+`r if (stuck) sprintf("Chain 2 accepted %d proposals during warmup. Its last accepted iteration was %d (zero denotes no accepted proposal). All %d retained draws repeat the same position.", length(moves), last_move, n_keep) else sprintf("On this run, chain 2 accepted %d post-warmup proposals. The exact failure pattern changed on rerunning the sampler.", sum(fit_old$accepted[keep, k]))`
+
+The last three columns summarize finite post-warmup energy errors. The
+Metropolis correction accepts with probability
+$\min\{1,\exp(-\Delta H)\}$.
+`r if (is.finite(best) && best < 0.001) sprintf("Even the most favorable finite proposal for this chain after warmup had acceptance probability %.2e.", best) else "The minimum finite energy error gives the largest acceptance probability among finite proposals."`
+Refreshing momentum changes the trajectory at every iteration. If the
+numerical integration repeatedly produces large positive energy errors,
+the position remains unchanged despite these new momenta.
+
+```{r radon-sensitivity-plot, echo=FALSE, fig.width=7, fig.height=4.3, out.width='100%', fig.align='center', fig.cap='Chain 2 after warmup. Both panels use the same vertical scale. HMC uses the same integration time in both runs.'}
+local({
+  old <- par(mfrow = c(2, 1), mar = c(3, 4.2, 2, 1),
+             mgp = c(1.9, 0.55, 0), las = 1, cex = 0.87)
+  on.exit(par(old))
+  tr <- cbind(fit_old$draws[, k, "eta_beta"],
+              fit_hmc$draws[, k, "eta_beta"])
+  for (j in 1:2) {
+    plot(keep, tr[, j], type = "l", ylim = extendrange(tr, f = 0.12),
+         col = c("#A24323", "#12636A")[j], lwd = 1.15,
+         main = c("Original HMC (0.03, 30)", "Revised HMC (0.02, 45)")[j],
+         ylab = expression(eta[beta]), xlab = "Iteration")
+  }
+})
+```
+
+### 6.1.1 Testing both step sizes at the same position
+
+A comparison of complete runs mixes the effect of the step size with
+differences in the positions visited. To isolate the numerical effect,
+we restart 250 one-step HMC transitions from the first retained position
+of the original second chain. Each pair uses the same initial momentum
+and integration time. We use fresh seeds for these pairs and reset the
+position before every trial. This experiment estimates acceptance at one
+position and contributes no draws to the posterior summaries.
+
+```{r radon-paired-check}
+q_fixed <- fit_old$draws[1, k, ]
+probe <- function(e, steps) {
+  vapply(seq_len(250L), function(j) {
+    set.seed(53800L + j)
+    HMC(1L, q_fixed, e, steps)$delta_H[1]
+  }, numeric(1))
+}
+probe_time <- system.time({
+  errors <- cbind(Original = probe(0.03, 30L),
+                  Revised = probe(0.02, 45L))
+})[["elapsed"]]
+prob <- exp(-pmax(errors, 0))
+prob[!is.finite(errors)] <- 0
+med_dh <- apply(errors, 2, function(x) {
+  if (any(is.finite(x))) median(x[is.finite(x)]) else NA_real_
+})
+tab(data.frame(Run = colnames(errors),
+               Nonfinite = colSums(!is.finite(errors)),
+               Median_dH = med_dh,
+               Mean_probability = sprintf("%.3e", colMeans(prob))),
+    caption = "Paired trials at the same starting position in chain 2.")
+```
+
+`r if (mean(prob[, 2]) > mean(prob[, 1])) "With the position held fixed, the smaller step size increased the average acceptance probability. This supports numerical integration error as an explanation for the original chain's behavior." else "The paired trials did not show an improvement in mean acceptance at this position."`
+These new momentum draws need not reproduce the exact error distribution
+of the original run. The experiment does not establish that a funnel
+caused the numerical errors.
+
+## 6.2 Trace Plots and Autocorrelation
+
+From this point onward, HMC refers to the revised configuration. We
+focus on $\eta_\beta=\log\sigma_\beta$, which measures variation in
+floor effects across counties on the log scale. The 25 counties without
+first-floor observations provide limited information about this
+variation.
+
+The left panels show the four chains on a common scale. The right panels
+show autocorrelation at lags 1 to 100, calculated within each chain.
+Persistent separation between traces suggests disagreement across
+chains. Slowly decaying autocorrelation indicates that nearby draws
+carry similar information.
+
+```{r radon-trace-acf, echo=FALSE, fig.width=7, fig.height=7.45, out.width='100%', fig.align='center', fig.cap='Traces and autocorrelations of the log standard deviation of county floor effects. Colors identify the same initial positions across samplers.'}
+chain_col <- c("#1C5085", "#BF4E20", "#007663", "#8B518D")
+local({
+  old <- par(mfrow = c(3, 2), mar = c(3.3, 3.7, 2.1, 0.8),
+             oma = c(0, 0, 1.9, 0), las = 1, cex = 0.92,
+             mgp = c(1.9, 0.5, 0))
+  on.exit(par(old))
+  traces <- lapply(chains, function(a) a[, , "eta_beta"])
+  lim <- range(unlist(traces))
+  for (m in names(traces)) {
+    z <- traces[[m]]
+    matplot(keep, z, type = "l", lty = 1, lwd = 0.55,
+            col = adjustcolor(chain_col, 0.68), ylim = lim,
+            xlab = "Iteration", ylab = expression(eta[beta]),
+            main = paste(m, "traces"))
+    ac <- apply(z, 2, function(u) {
+      if (sd(u) == 0) return(rep(NA_real_, 100))
+      as.numeric(acf(u, lag.max = 100, plot = FALSE)$acf)[-1]
+    })
+    matplot(1:100, ac, type = "l", lty = 1, col = chain_col,
+            ylim = c(-1, 1), xlab = "Lag", ylab = "ACF",
+            main = paste(m, "autocorrelation"))
+    abline(h = 0, col = "gray55", lty = 3)
+  }
+  par(fig = c(0, 1, 0, 1), mar = rep(0, 4), oma = rep(0, 4),
+      new = TRUE)
+  plot.new()
+  legend("top", legend = paste("Chain", 1:4), horiz = TRUE,
+         col = chain_col, lwd = 2, bty = "n", y.intersp = 0.7)
+})
+```
+
+The lag-one autocorrelation of $\eta_\beta$ provides a numerical check
+on the plots. We take the median across chains with nonzero variance.
+
+```{r radon-lag-one, echo=FALSE}
+lag_one <- function(a) {
+  z <- a[, , "eta_beta"]
+  rho <- apply(z, 2, function(u) {
+    if (sd(u) == 0) return(NA_real_)
+    cor(u[-1], u[-length(u)])
+  })
+  median(rho, na.rm = TRUE)
+}
+rho1 <- vapply(chains, lag_one, numeric(1))
+```
+
+The median lag-one correlations were `r fmt(rho1["MH"], 3)` for MH,
+`r fmt(rho1["HMC"], 3)` for HMC and `r fmt(rho1["NUTS"], 3)` for NUTS.
+These values describe dependence within chains. We also need to check
+whether chains starting from different points agree.
+
+## 6.3 Convergence and Effective Sample Size
+
+We use the `posterior` package [@posterior2026] to compute
+rank-normalized split $\widehat R$, bulk effective sample size (ESS),
+tail ESS, and the Monte Carlo standard error (MCSE) of the mean
+[@vehtari2021]. $\widehat R$ compares variation within and between
+chains. Bulk ESS measures information about the center of the
+distribution, while tail ESS measures information about its outer
+quantiles. MCSE describes the simulation error in an estimated posterior
+mean.
+
+Following Stan's diagnostic guidance [@stanDiagnostics], we screen for
+$\widehat R<1.01$ and use a minimum of 400 for both ESS measures across
+four chains. We require all three checks for every coordinate. An
+undefined diagnostic counts as a failed check. These thresholds help
+detect problems and cannot prove convergence.
+
+```{r radon-diagnostics, echo=FALSE}
+diagnose <- function(a) {
+  out <- posterior::summarise_draws(
+    posterior::as_draws_array(a), "mean", "sd", "rhat",
+    "ess_bulk", "ess_tail", "mcse_mean"
+  )
+  as.data.frame(out)
+}
+checks <- lapply(chains, diagnose)
+screen <- function(z) {
+  with(z, is.finite(rhat) & rhat < 1.01 &
+       is.finite(ess_bulk) & ess_bulk >= 400 &
+       is.finite(ess_tail) & ess_tail >= 400)
+}
+passed <- vapply(checks, function(z) sum(screen(z)), integer(1))
+overview <- do.call(rbind, lapply(names(checks), function(m) {
+  z <- checks[[m]]
+  data.frame(Method = m, Max_Rhat = max(z$rhat),
+             Min_bulk = min(z$ess_bulk), Min_tail = min(z$ess_tail),
+             Missing = sum(!is.finite(z$rhat) |
+                           !is.finite(z$ess_bulk) |
+                           !is.finite(z$ess_tail)),
+             Passed = passed[[m]])
+}))
+tab(overview, 3,
+    caption = "Convergence and effective sample size checks across 175 coordinates.")
+```
+
+The last column counts coordinates passing all three checks out of
+`r d`. MH passed for `r passed[["MH"]]` coordinates, classical HMC for
+`r passed[["HMC"]]`, and NUTS for `r passed[["NUTS"]]`.
+`r if (passed[["MH"]] < d) "The random walk failed the diagnostic screen despite an acceptance rate close to its pilot target. Small accepted moves can leave the chain near its previous position."`
+
+### 6.3.1 The population floor effect and its variation
+
+We examine $\mu_\beta$ and $\eta_\beta$ separately because a sampler can
+estimate the average floor effect accurately while struggling to
+estimate how much that effect varies across counties.
+
+```{r radon-floor-diagnostics, echo=FALSE}
+floor_diag <- do.call(rbind, lapply(names(checks), function(m) {
+  z <- checks[[m]]
+  j <- match(c("mu_beta", "eta_beta"), z$variable)
+  data.frame(Method = m, Quantity = c("Mean", "Log SD"),
+             Rhat = z$rhat[j], Bulk = z$ess_bulk[j],
+             Tail = z$ess_tail[j], MCSE = z$mcse_mean[j])
+}))
+tab(floor_diag, 4,
+    caption = "Diagnostics for the mean and log SD of county slopes.")
+```
+
+For $\eta_\beta$, the bulk ESS was `r fmt(floor_diag$Bulk[4], 0)` for
+HMC and `r fmt(floor_diag$Bulk[6], 0)` for NUTS, out of
+`r n_keep*n_chains` retained draws per method. The raw number of
+iterations alone therefore gives an incomplete picture of precision.
+
+### 6.3.2 Numerical diagnostics
+
+We also examine the number of nonfinite transitions and large positive
+energy errors in classical HMC. We use $\Delta H>1000$ as a warning
+threshold for the manual implementation. This threshold flags extreme
+errors. Even $\Delta H=20$ gives an acceptance probability of only
+$e^{-20}\approx 2.06\times10^{-9}$. We therefore examine the energy
+errors alongside chain-specific acceptance rates and trace plots. Stan
+evaluates divergences along the trajectory, whereas our manual check
+uses the endpoint energy error. For NUTS, we report divergences, maximum
+tree-depth hits and the energy Bayesian fraction of missing information
+(E-BFMI) by chain. Low E-BFMI suggests difficulty exploring the marginal
+energy distribution.
+
+```{r radon-energy-diagnostics, echo=FALSE}
+bad_steps <- function(fit) {
+  dh <- fit$delta_H[keep, , drop = FALSE]
+  colSums(!is.finite(dh) | dh > 1000)
+}
+sp <- rstan::get_sampler_params(fit_nuts, inc_warmup = FALSE)
+nuts_diag <- do.call(rbind, lapply(seq_along(sp), function(j) {
+  u <- sp[[j]]
+  en <- u[, "energy__"]
+  data.frame(Chain = j, Accept = mean(u[, "accept_stat__"]),
+             Steps = median(u[, "n_leapfrog__"]),
+             Divergences = sum(u[, "divergent__"]),
+             Depth = sum(u[, "treedepth__"] >= 10),
+             BFMI = mean(diff(en)^2) / var(en))
+}))
+tab(nuts_diag,
+    caption = "NUTS diagnostics by chain after warmup.")
+```
+
+In the table, *Accept* is Stan's mean trajectory acceptance statistic,
+*Steps* is the median number of leapfrog steps, and *Depth* counts hits
+at the maximum tree depth. The acceptance statistic has a different
+definition from the fraction of accepted endpoints in classical HMC.
+
+The original and revised HMC runs flagged `r sum(bad_steps(fit_old))`
+and `r sum(bad_steps(fit_hmc))` post-warmup transitions, respectively.
+NUTS recorded `r sum(nuts_diag$Divergences)` divergences and
+`r sum(nuts_diag$Depth)` maximum-depth hits. The smallest E-BFMI was
+`r fmt(min(nuts_diag$BFMI))`. We flag values below 0.30 for review.
+
+## 6.4 Computational Efficiency
+
+Our primary measure is median bulk ESS per sampling second. We take the
+median across the 175 coordinates and divide by elapsed sampling time,
+including warmup. We report a second rate that also includes recorded
+setup costs. Both measures exclude plotting and summarization.
+
+Setup costs reflect the work performed for this study. For MH we include
+the pilot run. For HMC we also include the initial four-chain run and
+the paired sensitivity experiment. For NUTS we use the time stored with
+the compiled model. This value may reflect reuse of a previously
+compiled model, so the setup-inclusive rate cannot establish how long a
+fresh build would take.
+
+```{r radon-performance}
+eligible <- passed == d
+eligible["HMC"] <- eligible["HMC"] && all(bad_steps(fit_hmc) == 0)
+eligible["NUTS"] <- eligible["NUTS"] &&
+  all(nuts_diag$Divergences == 0, nuts_diag$Depth == 0,
+      is.finite(nuts_diag$BFMI), nuts_diag$BFMI >= 0.30)
+sample_sec <- c(MH = fit_mh$elapsed, HMC = fit_hmc$elapsed,
+                NUTS = unname(time_nuts))
+setup_sec <- c(MH = tune_mh,
+               HMC = tune_hmc + fit_old$elapsed + probe_time,
+               NUTS = unname(compile_time))
+med_ess <- vapply(checks, function(z) median(z$ess_bulk), 0.0)
+med_ess[!eligible] <- NA_real_
+sec_ess <- med_ess / sample_sec
+overall_ess <- med_ess / (sample_sec + setup_sec)
+timing <- data.frame(Method = names(chains), Sample_s = sample_sec,
+                     Setup_s = setup_sec, Median_ESS = med_ess,
+                     ESS_per_s = sec_ess, With_setup = overall_ess)
+tab(timing, 2,
+    caption = "Sampling efficiency and recorded setup costs. Times are in seconds.")
+```
+
+We report `NA` for efficiency when a run fails the diagnostic screen.
+The column `ESS_per_s` shows the primary rate. The column `With_setup`
+includes the recorded setup costs.
+
+`r if (all(eligible[c("HMC","NUTS")])) sprintf("Revised HMC produced %.2f and NUTS produced %.2f median bulk effective draws per sampling second. The ratio of NUTS to HMC was %.2f. Including recorded setup costs, the rates were %.2f and %.2f, respectively.", sec_ess["HMC"], sec_ess["NUTS"], sec_ess["NUTS"]/sec_ess["HMC"], overall_ess["HMC"], overall_ess["NUTS"]) else "At least one gradient-based run failed the diagnostic screen, so we do not rank the two implementations."`
+
+Figure 2 shows autocorrelation for just one coordinate, $\eta_\beta$.
+The efficiency table summarizes all 175 coordinates. Negative
+autocorrelation in other coordinates can reduce Monte Carlo variance
+enough for their ESS to exceed the number of retained draws
+[@stanmanual].
+
+The timing comparison combines several effects. The manual R samplers
+use county and floor summaries computed during data preparation, outside
+the recorded timings. RStan evaluates the household likelihood in
+compiled C++ and adapts both the metric and trajectory length. A single
+model dimension cannot establish the asymptotic rates in Section 1.2. We
+used R `r as.character(getRversion())` and RStan
+`r as.character(packageVersion("rstan"))`. Timings vary by machine and
+compiler.
+
+## 6.5 What the Model Tells Us About Radon
+
+The target of inference is the average difference between first-floor
+and basement log radon across the population of counties. We summarize
+NUTS draws if they pass the diagnostic screen and use revised HMC as a
+cross-check. If only HMC passes, we use its draws. We keep the methods
+separate because combining their draws could hide disagreement.
+
+```{r radon-inference, echo=FALSE}
+use <- intersect(c("NUTS", "HMC"), names(eligible)[eligible])
+if (!length(use)) {
+  stop("Neither HMC run passed the checks. Inspect Section 6.3.")
+}
+primary <- use[1]
+get_global <- function(m) {
+  a <- chains[[m]]
+  g <- sapply(global_names, function(j) as.vector(a[, , j]))
+  g[, 3:5] <- exp(g[, 3:5])
+  colnames(g) <- c("mu_alpha", "mu_beta", "sigma_alpha",
+                   "sigma_beta", "sigma")
+  g
+}
+g <- get_global(primary)
+summ <- function(u) {
+  c(Mean = mean(u), SD = sd(u), Median = median(u),
+    Lower = unname(quantile(u, 0.025)),
+    Upper = unname(quantile(u, 0.975)))
+}
+post <- t(apply(g, 2, summ))
+tab(data.frame(Parameter = rownames(post), post), 3,
+    caption = "Posterior summaries of the five global parameters.")
+```
+
+The table uses `r primary` draws. Lower and upper limits are the 2.5th
+and 97.5th posterior percentiles. We exponentiate each draw of a log
+standard deviation before summarizing it. The posterior mean of
+$\sigma_\alpha$ is `r fmt(post["sigma_alpha", "Mean"], 3)` log units,
+which measures variation in basement means across counties. The
+posterior mean of $\sigma$ is `r fmt(post["sigma", "Mean"], 3)` log
+units, which measures residual variation among households within the
+same county and floor category.
+
+### 6.5.1 Interpreting the floor effect
+
+The model implies that $\exp(\beta_c)$ is the ratio of first-floor to
+basement geometric mean radon in county $c$. The population quantity
+$\exp(\mu_\beta)$ is the geometric mean of these ratios across the
+population of counties. We compute this ratio for every posterior draw
+and estimate $P(\mu_\beta<0\mid\mathbf y)$ by the fraction of negative
+draws.
+
+```{r radon-ratio, echo=FALSE}
+contrast <- do.call(rbind, lapply(use, function(m) {
+  b <- get_global(m)[, "mu_beta"]
+  r <- exp(b)
+  data.frame(Method = m, Mean_log = mean(b),
+             Median_ratio = median(r),
+             Lower = unname(quantile(r, .025)),
+             Upper = unname(quantile(r, .975)),
+             Negative = sum(b < 0))
+}))
+tab(contrast, 3,
+    caption = "Floor ratios and counts of negative population slopes.")
+b <- g[, "mu_beta"]
+ratio <- contrast$Median_ratio[1]
+pct <- 100 * abs(1 - ratio)
+direction <- if (ratio < 1) "lower" else "higher"
+```
+
+The posterior mean of $\mu_\beta$ was `r fmt(mean(b), 3)`, with a 95%
+credible interval of $(`r fmt(post["mu_beta","Lower"], 3)`,
+`r fmt(post["mu_beta","Upper"], 3)`)$. Of `r length(b)` retained
+`r primary` draws, `r sum(b < 0)` were negative. This yields an
+estimated posterior probability of `r fmt(mean(b < 0), 4)`, subject to
+Monte Carlo error.
+
+The posterior median ratio was `r fmt(ratio, 3)`, with a 95% credible
+interval of $(`r fmt(contrast$Lower[1], 3)`,`r
+fmt(contrast$Upper[1], 3)`)$. This corresponds to a typical first-floor
+geometric mean about `r fmt(pct, 1)`% `r direction` than the basement
+geometric mean. The comparison is an association across sampled homes.
+It does not establish a causal effect of changing the measurement floor
+in a particular home.
+
+### 6.5.2 Partial pooling in two counties
+
+To illustrate what the model learns from different amounts of data, we
+compare the county with the most basement observations among those with
+no first-floor measurements to the county with the most observations on
+its less frequently sampled floor. We choose the counties using sample
+counts alone.
+
+```{r radon-counties, echo=FALSE}
+only_b <- which(by_floor[, 2] == 0)
+j1 <- only_b[which.max(by_floor[only_b, 1])]
+j2 <- which.max(apply(by_floor, 1, min))
+county_result <- function(j) {
+  z <- as.vector(chains[[primary]][, , paste0("z_beta_", j)])
+  slope <- b + g[, "sigma_beta"] * z
+  ci <- unname(quantile(slope, c(.025, .975)))
+  label <- tools::toTitleCase(tolower(county_names[j]))
+  if (label == "Stlouis") label <- "St. Louis"
+  data.frame(County = label, Basement = by_floor[j, 1],
+             First = by_floor[j, 2], Mean = mean(slope),
+             Lower = ci[1], Upper = ci[2])
+}
+ct <- rbind(county_result(j1), county_result(j2))
+tab(ct, 3,
+    caption = "County floor effects on the log scale with 95% credible intervals.")
+```
+
+The means and intervals refer to the county-specific log floor effects.
+For `r ct$County[1]` County, the floor effect comes from the shared
+population distribution because the county has no first-floor
+measurements. For `r ct$County[2]` County, both floors contribute
+directly to the estimated contrast. The respective 95% interval widths
+are `r fmt(ct$Upper[1]-ct$Lower[1], 2)` and
+`r fmt(ct$Upper[2]-ct$Lower[2], 2)` log units. Even a large basement
+sample cannot by itself identify a within-county floor difference.
+
+## 6.6 Limitations
+
+The model omits soil radium and other housing characteristics considered
+by Price, Nero, and Gelman [@price1996]. It assumes a common residual
+variance and independent county intercepts and slopes conditional on the
+hyperparameters. Estimates of between-county slope variation may depend
+on the scale prior, especially in counties with measurements on only one
+floor. A sensitivity analysis could repeat the fit with alternative
+priors on $\sigma_\beta$.
+
+The comparison uses one dataset and one iteration budget. A longer
+random walk or a proposal covariance adapted to the posterior could
+change the results. All three methods use the same non-centered model,
+so this experiment cannot isolate the effect of non-centering.
+
+# 7 Conclusion
+
+The Minnesota radon example illustrates how the choice of sampler
+affects the reliability of a Bayesian analysis. Among the 175
+coordinates, `r passed[["MH"]]` passed all three numerical checks with
+random-walk MH, `r passed[["HMC"]]` with revised HMC, and
+`r passed[["NUTS"]]` with NUTS. The sensitivity experiment showed why we
+need to examine each chain individually. At the same integration time,
+changing the step size from 0.03 to 0.02 changed the second chain's
+post-warmup acceptance rate from `r fmt(rates[2, "Original"], 1)`% to
+`r fmt(rates[2, "Revised"], 1)`%.
+
+`r if (all(eligible[c("HMC","NUTS")])) sprintf("The two gradient-based samplers estimated median floor ratios of %.3f for HMC and %.3f for NUTS. Their agreement on this quantity provides a check on the manual implementation.", contrast$Median_ratio[contrast$Method == "HMC"], contrast$Median_ratio[contrast$Method == "NUTS"]) else sprintf("We based the floor comparison on %s, the gradient-based method that passed the diagnostic screen.", primary)`
+The estimated floor contrast also illustrates the value of partial
+pooling. The model can estimate a floor effect in counties observed only
+in basements, while the credible intervals reflect the uncertainty in
+that prediction.
+
+`r if (all(eligible[c("HMC","NUTS")])) sprintf("For these implementations, NUTS delivered %.2f times the median bulk ESS per sampling second of revised HMC.", sec_ess["NUTS"]/sec_ess["HMC"]) else "The diagnostic results preclude a reliable efficiency comparison between the gradient-based samplers."`
+Comparing fixed-length HMC and NUTS in the same compiled implementation
+with the same metric would help isolate the contribution of adaptive
+trajectory length.
+
+# Acknowledgments {.unnumbered}
+
+The authors acknowledge the use of OpenAI's ChatGPT in the preparation
+of this report. ChatGPT assisted with literature searches, mathematical
+explanations, R and Stan code development and debugging, LaTeX
+formatting, and grammatical revisions. The authors retain responsibility
+for the accuracy of the mathematical derivations, computational results,
+and interpretations presented in this report.
+
+\clearpage
+
+# Appendix A. Supporting R code
+
+Sections 6.1--6.5 use the following code to produce the figures,
+diagnostics, and posterior summaries. Each block runs once in the main
+analysis. The appendix displays the code without repeating the
+calculations.
+
+## A.1 Trace plots and autocorrelation
+
+```{r appendix-1, ref.label=c("radon-sensitivity-plot", "radon-trace-acf", "radon-lag-one"), eval=FALSE, echo=TRUE}
+```
+
+## A.2 Convergence and numerical diagnostics
+
+```{r appendix-2, ref.label=c("radon-diagnostics", "radon-floor-diagnostics", "radon-energy-diagnostics"), eval=FALSE, echo=TRUE}
+```
+
+## A.3 Posterior summaries and county comparisons
+
+```{r appendix-3, ref.label=c("radon-inference", "radon-ratio", "radon-counties"), eval=FALSE, echo=TRUE}
+```
+
+\clearpage
+
+# References
